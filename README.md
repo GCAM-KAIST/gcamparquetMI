@@ -1,17 +1,27 @@
 # gcamparquetMI
 
-R package `gcamparquetMI`, version 0.2.0.
+R package `gcamparquetMI`, version 0.3.0.
 
 It runs the GCAM-native queries of a ModelInterface query file (`Main_queries.xml`) on GCAM output stored as
 Parquet and returns the same tables as ModelInterface, and it converts GCAM BaseX databases to Parquet and back. No
 Java is needed. It works from R, from rgcam scripts, from gcamreport, from a desktop window with the ModelInterface
 layout, and from Claude Code.
 
-Queries that compute new quantities from several model outputs (for example primary energy with CCS) are not run by
-the engine. Three of them, the ones gcamreport needs, have R recipes; the others follow in release 3.
+Queries that compute new quantities from several model outputs (for example primary energy with CCS) are not
+evaluated as XQuery: each one of GCAM 9's catalogues has an R recipe that computes the same table directly from the
+Parquet data, and runs wherever a native query runs.
 
 ## Status
 
+- **0.3.0** (third release) adds:
+  - recipes for all 10 calculated queries of GCAM 9's catalogues (11 blocks, in two catalogue variants), in every
+    output: `gpq_query()` (tidy and ModelInterface tables), `gpq_batch()`, the command line, the window and rgcam
+    scripts; results record their recipe as `provenance`;
+  - ModelInterface's multi-table layout for the 3 group queries (class `gpq_mi_multi`);
+  - in the window: Run for calculated queries, one grid per sub-table, and custom queries (paste query XML, Edit
+    Query, Save, and the query file reloaded when it changes); `gpq_check_query()` says whether a query runs and why
+    not;
+  - a converter whose memory stays near 2.5 GB whatever the size of a scenario document, and that runs faster.
 - **0.2.0** (second release) adds:
   - the converter: `gpq_convert()` (BaseX to Parquet) and `gpq_to_basex()` (Parquet to BaseX), checked byte for
     byte; `gpq_open(convert = "ask")` offers to convert a BaseX folder that has no store yet;
@@ -24,13 +34,20 @@ the engine. Three of them, the ones gcamreport needs, have R recipes; the others
 - **0.1.0** (first release): the R API, the rgcam drop-in, the Claude Code skill and the equivalence check against
   ModelInterface.
 
-Stores are `<database>_pqt` folders in the `gcam-compact-nodes-v1` layout, written by `gpq_convert()` or directly
-by a GCAM build with the Parquet writer. Tested on Windows with R 4.4.2.
+Stores are `<database>_pqt` folders in the `gcam-compact-nodes-v1` layout, written by `gpq_convert()`. Tested on
+Windows with R 4.4.2.
 
 ## Install
 
 Needs R 4.4 or later with arrow, data.table, DBI, duckdb, jsonlite, Rcpp and xml2. Optional: rgcam (rgcam scripts),
 gcamreport and callr (the gcamreport bridge), shiny and callr (the window).
+
+From the Windows binary attached to the GitHub release (`gcamparquetMI_0.3.0.zip`, about 1.3 MB; installs in a few
+seconds):
+
+```r
+install.packages("gcamparquetMI_0.3.0.zip", repos = NULL, type = "win.binary")
+```
 
 From a clone of this repository (compiles C++, so Rtools 4.4 is needed):
 
@@ -39,7 +56,7 @@ git clone https://github.com/GCAM-KAIST/gcamparquetMI.git
 R CMD INSTALL gcamparquetMI
 ```
 
-The installed package is about 2.1 MB.
+The installed package is about 2.3 MB.
 
 ## Equivalence with ModelInterface and rgcam
 
@@ -47,7 +64,7 @@ The installed package is about 2.1 MB.
 ModelInterface's own CSV, block by block and line by line. On a GCAM 9 test run (33.2 million rows; reference
 CSVs from GCAM's ModelInterface jar on Java 8, run on a BaseX copy rebuilt from the store):
 
-| Batch | Native queries | Identical | Calculated (not run) | Not checked |
+| Batch | Native queries | Identical | Calculated (see below) | Not checked |
 |---|---|---|---|---|
 | GCAM 9 `Main_queries.xml`, all regions | 370 | 369 | 11 | 1: ModelInterface ran out of memory |
 | GCAM 9, global region | 370 | 369 | 11 | 1: ModelInterface ran out of memory |
@@ -65,25 +82,29 @@ and the same error for the 50th, with the same warnings. Through the gcamreport 
 requested was `identical()` to rgcam 1.2.0's: 87 of 87 on the test run and 59 of 59 checked on a GCAM 9.1
 Reference run to 2100, including the 3 recipes.
 
+**Calculated queries (0.3.0).** On the USA run, all 11 calculated blocks of the GCAM 9 catalogue are identical to
+ModelInterface's, through `gpq_query()` and through the window's own query function: 9 tables (2 of them in the
+multi-table layout) and 2 error lines that ModelInterface itself writes on this database ("building floorspace per
+capita", and "LDV energy by primary fuel", whose sector this database lacks). Spot checks on the USA, China and EU-15
+run, the global run and all-region rows of the second catalogue variant are identical as well.
+
 **Converter.** Each conversion, in either direction, rebuilds the serialization of every scenario document and
-checks its SHA-256 against the source; a difference stops it. A store written directly by GCAM (a 2035 Reference
-run, 78.3 million rows) went to BaseX and back with the same SHA-256 and document id, and query results identical
-byte for byte; an 8-scenario store went to BaseX and back with identical row groups and SHA-256.
+checks its SHA-256 against the source; a difference stops it. A store of 78.3 million rows went to BaseX
+and back with the same SHA-256 and document id, and query results identical
+byte for byte; an 8-scenario store went to BaseX and back with identical row groups and SHA-256. The 0.3.0 converter
+writes byte-identical output to 0.2.0's.
 
 ## Limits of this release
 
-- Calculated queries run only through the rgcam route (`runQuery`, used by gcamreport) and only for the 3 with a
-  recipe. In `gpq_query()`, `gpq_batch()`, the command line and the window they are reported as not run; release 3
-  adds the remaining recipes and runs them everywhere.
-- Queries marked `group="true"` (ModelInterface's multi-table layout) are refused; in GCAM 9's catalogue all such
-  queries are calculated queries.
+- A recipe matches the exact text of a calculated query in GCAM 9's catalogues. Another text (another GCAM version,
+  or an edited query) is not run; `gpq_check_query()` reports it.
+- Queries marked `group="true"` run only through a recipe; GCAM 9's catalogues hold no native group queries.
 - XPath forms beyond those the GCAM catalogues use are refused where BaseX raises an error or the engine does not
   reproduce BaseX's answer; [docs/MI-BEHAVIOUR.md](docs/MI-BEHAVIOUR.md) lists them. Cost-curve results are reported
   as unsupported.
-- Memory and time: a query needs up to about 3.4 GB on the test run. The converter holds one scenario document
-  at a time (about 0.7 GB plus 38 MB per million rows) and took 3-10 min per document of 33-49 million rows on the
-  test laptop. The gcamreport bridge took 4.0 min and 5.3 GB for 3 regions of a 2100 run. Release 3 caps the
-  converter's memory and speeds up its write.
+- Memory and time on the test laptop: a query needs up to about 3.4 GB on the test run. The converter keeps
+  memory near 2.5 GB and converts a test run of 33.2 million rows in about 2 min, back to BaseX in about 1 min.
+  The gcamreport bridge took 4.0 min and 5.3 GB for 3 regions of a 2100 run.
 - Tested on Windows with R 4.4.2 only.
 
 ## Use from R
@@ -93,6 +114,8 @@ library(gcamparquetMI)
 db  <- gpq_open("C:/gcam/output/database_basexdb_pqt")            # or the BaseX folder path
 cat <- gpq_catalog("C:/gcam/output/queries/Main_queries.xml")
 gpq_find("co2 emissions by region")
+
+gpq_check_query("primary energy consumption with CCS by region (direct equivalent)")   # runs through a recipe?
 
 x  <- gpq_query(db, "CO2 emissions by region")                     # long table: one row per value
 mi <- gpq_query(db, "CO2 emissions by region", output = "mi")      # ModelInterface's table

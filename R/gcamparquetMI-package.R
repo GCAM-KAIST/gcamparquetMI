@@ -10,7 +10,7 @@ NULL
 utils::globalVariables(c(
   "Units", "active", "akey", "builder", "depth", "document", "document_id", "elem", "end_id", "g", "group",
   "i.depth", "i.end_id", "i.unit", "id", "inner", "kind", "name", "node", "ord", "parent", "path", "position", "r",
-  "rundate", "scenario", "tag", "type", "unit", "val", "value"
+  "rundate", "scenario", "tag", "tg", "type", "unit", "val", "value"
 ))
 
 # Package-wide state: the skeleton cache (see R/store.R).

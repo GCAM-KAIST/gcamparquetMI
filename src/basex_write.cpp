@@ -1,8 +1,8 @@
 // Parquet -> document order, and the BaseX 9.x (STORAGE 9.0.1) writer. A node file (sorted by tag, region, id) is
-// loaded row group by row group into compact arrays indexed by id; from there the document is replayed in order,
-// either into the serialization hash (the converter's check) or into the files of a new BaseX database. The writer
-// follows the research prototypes bxwrite.py and t10_writer.py (not included here), which reproduced
-// BaseX 9.5's CREATE DB byte for byte on a 1.09 M-node subset.
+// loaded row group by row group into compact arrays indexed by id, one window of ids at a time; each window is
+// replayed in order, either into the serialization hash (the converter's check) or into the files of a new BaseX
+// database, whose state carries over from window to window. The writer
+// reproduces BaseX 9.5's CREATE DB byte for byte (checked on a 1.09 M-node subset).
 #include <Rcpp.h>
 
 #include <algorithm>
@@ -60,11 +60,16 @@ void tree_add(Tree& t, List df) {
   codes(forder, t.orders, corder);
   codes(ftext, t.texts, ctext);
   if (t.tags.keys.size() > 65535) refuse("more than 65535 distinct element names");
+  bool ends = t.want_end && df.containsElementNamed("end_id");
+  IntegerVector endc;
+  if (ends) endc = df["end_id"];
   R_xlen_t m = id.size();
   for (R_xlen_t i = 0; i < m; i++) {
-    int k = id[i];
-    if (k == NA_INTEGER || k < 0 || k >= t.n) refuse("a node id is outside 0 .. rows - 1");
+    if (id[i] == NA_INTEGER || id[i] < 0) refuse("a node id is missing or negative");
+    int64_t k = (int64_t) id[i] - t.offset;
+    if (k < 0 || k >= t.n) continue;   // outside this window
     if (t.flags[k] & F_SET) refuse("a node id appears twice");
+    if (ends) t.endid[k] = endc[i] == NA_INTEGER ? -1 : endc[i];
     uint8_t fl = F_SET;
     uint32_t tg = ctag[i];
     if (!tg) refuse("a node has no tag");
@@ -77,21 +82,26 @@ void tree_add(Tree& t, List df) {
     t.text[k] = ctext[i];
     if (!R_IsNA(val[i])) { fl |= F_VALUE; t.value[k] = val[i]; }
     t.flags[k] = fl;
+    t.filled++;
   }
-  t.filled += m;
 }
 
 }  // namespace
 
+// A tree for the ids offset .. offset + rows - 1 of a node file; `ends` also keeps end_id (for the BaseX writer).
 // [[Rcpp::export(.basex_write_tree_new)]]
-SEXP basex_write_tree_new(double rows) {
+SEXP basex_write_tree_new(double rows, double offset = 0, bool ends = false) {
   if (rows < 0 || rows > 2147483647.0) stop("row count out of range");
-  XPtr<Tree> xp(new Tree((int64_t) rows), true);
+  std::unique_ptr<Tree> t(new Tree((int64_t) rows));
+  t->offset = (int64_t) offset;
+  t->want_end = ends;
+  if (ends) t->endid.assign((size_t) rows, -1);
+  XPtr<Tree> xp(t.release(), true);
   return xp;
 }
 
-// Add one row group (a data frame with id, depth, tag, name, type, unit, year, vintage, other_attrs, attr_order,
-// value and text; string columns as factors).
+// Add one row group (a list with id, depth, tag, name, type, unit, year, vintage, other_attrs, attr_order, value,
+// text and optionally end_id; string columns as factors or character vectors). Rows outside the window are skipped.
 // [[Rcpp::export(.basex_write_tree_add)]]
 void basex_write_tree_add(SEXP xp_, List df) {
   XPtr<Tree> t(xp_);
@@ -102,40 +112,63 @@ void basex_write_tree_add(SEXP xp_, List df) {
   }
 }
 
-// The serialization SHA-256 of the loaded document, its byte count, the row count and the rows per tag.
-// [[Rcpp::export(.basex_write_tree_hash)]]
-List basex_write_tree_hash(SEXP xp_) {
-  XPtr<Tree> t(xp_);
+namespace {
+struct Hasher {
+  XmlSink sink;
+  std::unordered_map<std::string, double> counts;
+  int64_t rows = 0;
+};
+}  // namespace
+
+// The serialization hash of a document replayed window by window: new, add each window in id order, finish.
+// [[Rcpp::export(.basex_write_hash_new)]]
+SEXP basex_write_hash_new() {
+  XPtr<Hasher> xp(new Hasher(), true);
+  return xp;
+}
+
+// [[Rcpp::export(.basex_write_hash_add)]]
+void basex_write_hash_add(SEXP hx, SEXP tree) {
+  XPtr<Hasher> h(hx);
+  XPtr<Tree> t(tree);
   try {
+    if (t->offset != h->rows) refuse("windows must follow each other in id order");
     t->prepare();
-    XmlSink sink;
     std::vector<Tree::AttrRef> at;
-    std::vector<double> counts(t->tags.keys.size(), 0);
     const char* tp;
     size_t tn;
+    std::vector<double*> cnt(t->tags.keys.size(), nullptr);
     for (int64_t k = 0; k < t->n; k++) {
       if ((k & 0xFFFFF) == 0) Rcpp::checkUserInterrupt();
       size_t d = t->depth[k];
-      if (d > sink.open() || (k > 0 && d == 0)) refuse("node depths do not describe one document in id order");
-      while (sink.open() > d) sink.end();
+      if (d > h->sink.open() || (h->rows > 0 && d == 0)) refuse("node depths do not describe one document in id order");
+      while (h->sink.open() > d) h->sink.end();
       const std::string& tag = t->tags.keys[t->tag[k]];
-      counts[t->tag[k]]++;
-      sink.start(tag);
+      if (!cnt[t->tag[k]]) cnt[t->tag[k]] = &h->counts[tag];
+      (*cnt[t->tag[k]])++;
+      h->sink.start(tag);
       t->attrs(k, at);
-      for (auto& a : at) sink.attr(*a.key, a.v, a.n);
-      if (t->text_of(k, tp, tn)) sink.text(tp, tn);
+      for (auto& a : at) h->sink.attr(*a.key, a.v, a.n);
+      if (t->text_of(k, tp, tn)) h->sink.text(tp, tn);
+      h->rows++;
     }
-    std::string sha = sink.finish();
-    uint64_t bytes = sink.bytes();
-    NumericVector tc(counts.begin(), counts.end());
-    CharacterVector nm(t->tags.keys.size());
-    for (size_t i = 0; i < t->tags.keys.size(); i++) nm[i] = String(t->tags.keys[i], CE_UTF8);
-    tc.attr("names") = nm;
-    return List::create(_["sha256"] = sha, _["bytes"] = (double) bytes,
-                        _["rows"] = (double) t->n, _["tag_counts"] = tc);
   } catch (std::exception& e) {
     stop(e.what());
   }
+}
+
+// [[Rcpp::export(.basex_write_hash_finish)]]
+List basex_write_hash_finish(SEXP hx) {
+  XPtr<Hasher> h(hx);
+  std::string sha = h->sink.finish();
+  uint64_t bytes = h->sink.bytes();
+  NumericVector tc(h->counts.size());
+  CharacterVector nm(h->counts.size());
+  size_t i = 0;
+  for (auto& kv : h->counts) { tc[i] = kv.second; nm[i] = String(kv.first, CE_UTF8); i++; }
+  tc.attr("names") = nm;
+  return List::create(_["sha256"] = sha, _["bytes"] = (double) bytes, _["rows"] = (double) h->rows,
+                      _["tag_counts"] = tc);
 }
 
 // ---- BaseX writer --------------------------------------------------------------------------------------------------
@@ -402,50 +435,76 @@ class Writer {
     record(r);
   }
 
-  // Append one document; returns the hash and byte count of its serialization as written.
-  std::pair<std::string, uint64_t> doc(Tree& t, const std::string& name) {
+  // A document is written in three calls: doc_begin with the records of every element (1 + attributes + text, by
+  // id), doc_add for each window of ids in order, doc_end, which returns the hash and size of the serialization.
+  std::vector<uint32_t>* cpre = nullptr;   // cumulative records before each id (n + 1 values)
+  int64_t cn = 0, doc_pre = 0, base = 0, done = 0;
+  std::vector<int64_t> stack;
+  XmlSink dsink;
+  std::unordered_map<std::string, int32_t> elem_ids;
+
+  void doc_begin(std::vector<uint32_t>& counts, int64_t n, const std::string& name) {
+    if (cpre) refuse("a document is already being written");
+    if (n < 1) refuse("the node file is empty");
+    uint64_t acc = 0;
+    for (int64_t k = 0; k <= n; k++) {
+      uint64_t c = counts[k];
+      if (k < n && !c) refuse("the node file does not hold every id from 0 to rows - 1");
+      counts[k] = (uint32_t) acc;
+      acc += c;
+      if (acc > 2147483647ULL) refuse("the document exceeds BaseX's 2^31 node limit");
+    }
+    if ((uint64_t) pre + 1 + acc > 2147483647ULL) refuse("the database exceeds BaseX's 2^31 node limit");
+    cpre = &counts;
+    cn = n;
+    doc_pre = pre;
+    docs.push_back(doc_pre);
+    rec_doc(txt.ref(name.data(), name.size()), (uint32_t) (1 + acc), (uint32_t) pre);
+    pre++;
+    base = pre;
+    done = 0;
+    stack.assign(258, 0);
+    dsink = XmlSink();
+  }
+
+  void doc_add(Tree& t) {
+    if (!cpre) refuse("no document is being written");
+    if (t.offset != done) refuse("windows must follow each other in id order");
+    if (!t.want_end) refuse("the window was loaded without end ids");
     t.prepare();
-    int64_t n = t.n;
-    if (n < 1 || t.depth[0] != 0) refuse("the node file does not start with the document element");
-    // pass 1: records per element (1 + attributes + text) and subtree sizes
-    std::vector<uint32_t> nodes(n), size(n);
+    std::vector<uint32_t>& cp = *cpre;
     std::vector<Tree::AttrRef> at;
     const char* tp;
     size_t tn;
-    for (int64_t k = 0; k < n; k++) nodes[k] = (uint32_t) (1 + t.nattrs(k) + (t.has_text(k) ? 1 : 0));
-    std::vector<uint64_t> acc(258, 0);
-    for (int64_t k = n - 1; k >= 0; k--) {
-      int d = t.depth[k];
-      uint64_t s = nodes[k] + acc[d + 1];
-      acc[d + 1] = 0;
-      acc[d] += s;
-      if (s > 2147483647ULL) refuse("a subtree exceeds BaseX's 2^31 node limit");
-      size[k] = (uint32_t) s;
-    }
-    if (acc[0] != size[0]) refuse("the node file holds more than one document element");
-    if ((uint64_t) pre + 1 + acc[0] > 2147483647ULL) refuse("the database exceeds BaseX's 2^31 node limit");
-    // pass 2: records and values in document order
-    int64_t doc_pre = pre;
-    docs.push_back(doc_pre);
-    rec_doc(txt.ref(name.data(), name.size()), (uint32_t) (1 + size[0]), (uint32_t) pre);
-    pre++;
     std::vector<int32_t> tag_id(t.tags.keys.size(), 0);
     std::vector<std::vector<int32_t>> order_id(t.order_split.size());
-    std::vector<int64_t> stack(258, 0);
-    XmlSink sink;
-    for (int64_t k = 0; k < n; k++) {
+    for (int64_t k = 0; k < t.n; k++) {
       if ((k & 0xFFFFF) == 0) Rcpp::checkUserInterrupt();
+      int64_t gid = t.offset + k;
       int d = t.depth[k];
-      if ((size_t) d > sink.open() || (k > 0 && d == 0)) refuse("node depths do not describe one document in id order");
-      while (sink.open() > (size_t) d) sink.end();
+      if (gid == 0 && d != 0) refuse("the node file does not start with the document element");
+      if ((size_t) d > dsink.open() || (gid > 0 && d == 0)) refuse("node depths do not describe one document in id order");
+      while (dsink.open() > (size_t) d) dsink.end();
       uint16_t tg = t.tag[k];
       const std::string& tagname = t.tags.keys[tg];
-      if (!tag_id[tg]) tag_id[tg] = elem.put(tagname); else elem.check();
+      if (!tag_id[tg]) {   // the first use of this name in the window: BaseX puts every occurrence
+        auto it = elem_ids.find(tagname);
+        if (it != elem_ids.end()) { elem.check(); tag_id[tg] = it->second; }
+        else { tag_id[tg] = elem.put(tagname); elem_ids.emplace(tagname, tag_id[tg]); }
+      } else {
+        elem.check();
+      }
       size_t na = t.attrs(k, at);
+      bool ht = t.text_of(k, tp, tn);
+      int64_t e = base + cp[gid];
+      if ((int64_t) (cp[gid + 1] - cp[gid]) != (int64_t) (1 + na + (ht ? 1 : 0)))
+        refuse("an element's attribute or text count differs between the two reads of the node file");
+      int64_t endk = t.endid[k] >= 0 ? t.endid[k] : gid + 1;
+      if (endk <= gid || endk > cn) refuse("an end_id is outside the document");
+      uint32_t size = cp[endk] - cp[gid];
       int64_t ppre = d == 0 ? doc_pre : stack[d - 1];
-      int64_t e = pre;
-      rec_elem((int) na + 1, tag_id[tg], (uint32_t) (e - ppre), size[k], (uint32_t) e);
-      sink.start(tagname);
+      rec_elem((int) na + 1, tag_id[tg], (uint32_t) (e - ppre), size, (uint32_t) e);
+      dsink.start(tagname);
       if (na) {
         uint32_t oc = t.asets[t.aset[k] - 1].order - 1;
         std::vector<int32_t>& ids = order_id[oc];
@@ -453,18 +512,25 @@ class Writer {
         else for (size_t i = 0; i < na; i++) attr.check();
         for (size_t i = 0; i < na; i++) {
           rec_attr((int) i + 1, ids[i], atv.ref(at[i].v, at[i].n), (uint32_t) (e + 1 + i));
-          sink.attr(*at[i].key, at[i].v, at[i].n);
+          dsink.attr(*at[i].key, at[i].v, at[i].n);
         }
       }
-      if (t.text_of(k, tp, tn)) {
+      if (ht) {
         rec_text((uint32_t) (1 + na), txt.ref(tp, tn), (uint32_t) (e + 1 + na));
-        sink.text(tp, tn);
+        dsink.text(tp, tn);
       }
       stack[d] = e;
-      pre = e + nodes[k];
+      done++;
     }
-    std::string sha = sink.finish();
-    return std::make_pair(sha, sink.bytes());
+  }
+
+  std::pair<std::string, uint64_t> doc_end() {
+    if (!cpre) refuse("no document is being written");
+    if (done != cn) refuse("the windows did not cover every id of the document");
+    pre = base + (*cpre)[cn];
+    cpre = nullptr;
+    std::string sha = dsink.finish();
+    return std::make_pair(sha, dsink.bytes());
   }
 
   // Finish the files: the last table page, tbli, a GCAM-style inf.basex and the empty text-index pair.
@@ -534,14 +600,60 @@ SEXP basex_write_open(std::string folder) {
   }
 }
 
-// Append the document held by a loaded tree; returns its position and the hash of the serialization written.
-// [[Rcpp::export(.basex_write_doc)]]
-List basex_write_doc(SEXP writer, SEXP tree, std::string name) {
+// Records per element (1 + attributes + text) of a document with n elements, filled row group by row group.
+// [[Rcpp::export(.basex_write_counts_new)]]
+SEXP basex_write_counts_new(double n) {
+  if (n < 1 || n > 2147483647.0) stop("row count out of range");
+  XPtr<std::vector<uint32_t>> xp(new std::vector<uint32_t>((size_t) n + 1, 0), true);
+  return xp;
+}
+
+// [[Rcpp::export(.basex_write_counts_add)]]
+void basex_write_counts_add(SEXP cx, IntegerVector id, IntegerVector records) {
+  XPtr<std::vector<uint32_t>> c(cx);
+  try {
+    size_t n = c->size() - 1;
+    for (R_xlen_t i = 0; i < id.size(); i++) {
+      if (id[i] == NA_INTEGER || id[i] < 0 || (size_t) id[i] >= n) refuse("a node id is outside 0 .. rows - 1");
+      if ((*c)[id[i]]) refuse("a node id appears twice");
+      if (records[i] < 1) refuse("bad record count");
+      (*c)[id[i]] = (uint32_t) records[i];
+    }
+  } catch (std::exception& e) {
+    stop(e.what());
+  }
+}
+
+// Start a document: its BaseX document name and the record counts from .basex_write_counts_add().
+// [[Rcpp::export(.basex_write_doc_begin)]]
+double basex_write_doc_begin(SEXP writer, SEXP cx, std::string name) {
+  XPtr<Writer> w(writer);
+  XPtr<std::vector<uint32_t>> c(cx);
+  try {
+    w->doc_begin(*c, (int64_t) c->size() - 1, name);
+    return (double) w->doc_pre;
+  } catch (std::exception& e) {
+    stop(e.what());
+  }
+}
+
+// [[Rcpp::export(.basex_write_doc_add)]]
+void basex_write_doc_add(SEXP writer, SEXP tree) {
   XPtr<Writer> w(writer);
   XPtr<Tree> t(tree);
   try {
-    int64_t at = w->pre;
-    auto h = w->doc(*t, name);
+    w->doc_add(*t);
+  } catch (std::exception& e) {
+    stop(e.what());
+  }
+}
+
+// [[Rcpp::export(.basex_write_doc_end)]]
+List basex_write_doc_end(SEXP writer) {
+  XPtr<Writer> w(writer);
+  try {
+    int64_t at = w->doc_pre;
+    auto h = w->doc_end();
     return List::create(_["pre"] = (double) at, _["size"] = (double) (w->pre - at), _["sha256"] = h.first,
                         _["bytes"] = (double) h.second);
   } catch (std::exception& e) {
@@ -574,12 +686,10 @@ List basex_write_close(SEXP writer, CharacterVector meta) {
 
 // Free a loaded tree, or a writer, now (instead of when R collects it).
 // [[Rcpp::export(.basex_write_free)]]
-void basex_write_free(SEXP xp_, bool writer = false) {
-  if (writer) {
-    XPtr<Writer> w(xp_);
-    w.release();
-  } else {
-    XPtr<Tree> t(xp_);
-    t.release();
-  }
+void basex_write_free(SEXP xp_, std::string what) {
+  if (what == "writer") { XPtr<Writer> w(xp_); w.release(); }
+  else if (what == "tree") { XPtr<Tree> t(xp_); t.release(); }
+  else if (what == "hasher") { XPtr<Hasher> h(xp_); h.release(); }
+  else if (what == "counts") { XPtr<std::vector<uint32_t>> c(xp_); c.release(); }
+  else stop("unknown object kind " + what);
 }

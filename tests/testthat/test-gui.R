@@ -337,3 +337,141 @@ test_that("jobs run in persistent workers, and cancelling a running job replaces
   .gui_pool_submit(pool, "j3", ".gui_batch_message", list(errors = 0L))
   expect_identical(wait()[[1]]$result$text, "Successfully ran batch query")
 })
+
+# ---- 0.3.0: query check, recipe queries in the tree, custom queries ----------------------------------------------
+
+native_q <- paste0("<supplyDemandQuery title='new'><axis1 name='sector'>sector</axis1><axis2 name='Year'>output</axis2>",
+                   "<xPath buildList='true' dataName='output' group='false' sumAll='false'>",
+                   "*[@type='sector' and @name='newnewsector']/output/node()</xPath><comments>mine</comments></supplyDemandQuery>")
+fake_recipe <- function(xml) if (grepl("local:f", xml, fixed = TRUE)) list(id = "calc_one", version = 2L) else NULL
+
+test_that("gpq_check_query says native, recipe, calculated or unsupported, with the reasons", {
+  cat <- .catalogue_read(tree_xml())
+  ck <- gpq_check_query(1:4, catalog = cat)
+  expect_identical(ck$kind, c("native", "unsupported", "calculated", "native"))
+  expect_match(ck$reasons[2], "no axis1 or axis2")
+  expect_match(ck$reasons[3], "declare function")
+  expect_identical(gpq_check_query(native_q)$kind, "native")
+  expect_identical(gpq_check_query("<x>not a query</x>")$kind, "unsupported")
+  bad <- sub("*[@type='sector' and @name='newnewsector']/output/node()", "output[sum(x)]/node()", native_q, fixed = TRUE)
+  expect_identical(gpq_check_query(bad)$kind, "calculated")
+  local_mocked_bindings(.recipes_find = fake_recipe)
+  ck <- gpq_check_query(3, catalog = cat)
+  expect_identical(c(ck$kind, ck$recipe, ck$reasons), c("recipe", "recipe:calc_one@2", ""))
+})
+
+test_that("a calculated query with a recipe can run, keeps its icon type and names the recipe", {
+  local_mocked_bindings(.recipes_find = fake_recipe)
+  tr <- .gui_tree(.catalogue_read(tree_xml()))
+  calc <- tr$children[[1]]$children[[2]]
+  expect_identical(c(calc$id, calc$type), c("q3", "recipe"))
+  expect_match(calc$tooltip, "Recipe: calc_one, version 2", fixed = TRUE)
+  expect_true(.gui_can_run(c("q1", "q3"), tr))
+  local_mocked_bindings(.recipes_find = function(xml) NULL)
+  tr <- .gui_tree(.catalogue_read(tree_xml()))
+  expect_match(tr$children[[1]]$children[[2]]$tooltip, "Calculated query: not run by the engine.", fixed = TRUE)
+  expect_false(.gui_can_run("q3", tr))
+})
+
+test_that("pasted query XML is found in its wrappers and checked; other text gives nothing", {
+  wrapped <- paste0("<MultipleQuerySelection><aQuery><region name='USA'/>", native_q, "</aQuery>",
+                    sub("title='new'", "title='second'", native_q), "</MultipleQuerySelection>")
+  p <- .gui_paste_queries(wrapped)
+  expect_identical(vapply(p, `[[`, "", "title"), c("new", "second"))
+  expect_identical(p[[1]]$check$kind, "native")
+  expect_identical(.gui_paste_queries(native_q)[[1]]$title, "new")
+  expect_identical(.gui_paste_queries(paste(native_q, native_q))[[2]]$title, "new")   # two bare queries
+  expect_length(.gui_paste_queries("just some text"), 0L)
+  expect_length(.gui_paste_queries("<a><b/></a>"), 0L)
+  expect_identical(.gui_check_line(p[[1]]$check), "Runs natively.")
+  expect_identical(.gui_check_line(list(kind = "recipe", recipe = "recipe:calc_one@2")), "Runs with recipe calc_one.")
+  expect_identical(.gui_check_line(list(kind = "calculated", reasons = "declare function")),
+                   "Calculated query without a recipe: declare function.")
+})
+
+test_that("pasted queries form a 'Pasted queries' group and the root reads 'queries*'", {
+  tr <- .gui_tree_with_pasted(.gui_tree(.catalogue_read(tree_xml())), .gui_paste_queries(native_q))
+  expect_identical(tr$text, "queries*")
+  g <- tr$children[[length(tr$children)]]
+  expect_identical(c(g$id, g$text, g$children[[1]]$id, g$children[[1]]$type), c("gp", "Pasted queries", "p1", "query"))
+  expect_match(g$children[[1]]$tooltip, "Pasted queries:<br>new<br><br>Comments:<br>mine<br><br>Runs natively.", fixed = TRUE)
+  expect_true(.gui_can_run("p1", tr))
+})
+
+test_that("a reload keeps the selection even when positions shift", {
+  f <- tree_xml()
+  old <- .gui_tree(.catalogue_read(f))
+  x <- readLines(f)
+  writeLines(append(x, paste0(" ", native_q), after = 1L), f)    # a query inserted before everything else
+  new <- .gui_tree(.catalogue_read(f))
+  expect_identical(.gui_keep_selection(old, new, c("q1", "q4")), c("q2", "q5"))
+  expect_identical(.gui_keep_selection(old, new, "q99"), character())
+  # a pasted query that was saved into the file keeps its selection (the root loses its "queries*" mark)
+  pasted <- .gui_tree_with_pasted(new, .gui_paste_queries(native_q))
+  writeLines(.gui_append_pasted(paste(readLines(f), collapse = "\n"), native_q), f)
+  saved <- .gui_tree(.catalogue_read(f))
+  expect_identical(.gui_keep_selection(pasted, saved, "p1"), "q6")
+})
+
+test_that("File > Save appends the pasted queries as a group and leaves every other byte; Save As makes a new file", {
+  f <- tree_xml()
+  x <- gsub("\r?\n", "\r\n", paste(readLines(f), collapse = "\n"))
+  out <- .gui_append_pasted(x, native_q)
+  at <- regexpr("  <queryGroup name=\"Pasted queries\">", out, fixed = TRUE)
+  expect_identical(substr(out, 1L, at - 1L), substr(x, 1L, at - 1L))
+  expect_match(out, "</queryGroup>\r\n</queries>$")
+  g <- tempfile(fileext = ".xml"); writeBin(charToRaw(out), g)
+  cat <- .catalogue_read(g)
+  expect_identical(cat$title[nrow(cat)], "new")
+  expect_identical(cat$group[nrow(cat)], "Pasted queries")
+  n <- tempfile(fileext = ".xml"); writeLines(.gui_new_query_file(native_q), n)
+  expect_identical(.catalogue_read(n)$title, "new")
+  expect_error(.gui_append_pasted("<queries/>", native_q), "no closing")
+})
+
+test_that("saving into a query file sends the previous file to the Recycle Bin first", {
+  skip_on_cran()
+  skip_on_os(c("mac", "linux", "solaris"))
+  f <- tree_xml()
+  before <- unname(tools::md5sum(f))
+  bin <- suppressMessages(.gui_save_query_file(f, native_q))
+  expect_identical(.catalogue_read(f)$title[5], "new")
+  expect_false(file.exists(paste0(f, ".tmp")))
+  expect_identical(unname(tools::md5sum(bin)), before)          # the previous file, recoverable
+  unlink(c(bin, file.path(dirname(bin), sub("^\\$R", "$I", basename(bin)))))   # test file only
+})
+
+# ---- 0.3.0: calculated queries run through their recipes; multi-table results -----------------------------------
+
+# A ModelInterface multi-table result as .table_multi() (R/table.R) builds it: sub-tables without
+# label columns, the axis column, a Total row, and a label line each.
+sub_table <- function(label, v) {
+  structure(list(title = "trace", header = c("Primary Fuel", "2005", "2010", "Units"),
+                 labels = matrix(character(), 3L, 0L), node = c("coal", "gas", "Total"),
+                 values = matrix(c(v[1:2], sum(v[1:2]), v[3:4], sum(v[3:4])), 3L, dimnames = list(NULL, c("2005", "2010"))),
+                 units = c("EJ", "EJ", "EJ"), cols = c("2005", "2010", "Units"), axis1_name = "Primary Fuel",
+                 label = label), class = "gpq_mi_table")
+}
+multi_table <- function() {
+  structure(list(title = "trace", comments = NA_character_,
+                 tables = list(sub_table("scenario: Ref,   region: USA", c(1.5, 2, 1e-4, 4)),
+                               sub_table("scenario: Ref,   region: China", c(3, 1, 0, 2))),
+                 cols = c("2005", "2010", "Units"), axis1_name = "Primary Fuel"), class = "gpq_mi_multi")
+}
+
+test_that("a multi-table result gives one grid per sub-table with ModelInterface's title line", {
+  m <- multi_table()
+  gs <- .gui_grid_sources(m)
+  expect_length(gs, 2L)
+  expect_identical(gs[[1]]$header, c("Primary Fuel", "2005", "2010", "Units"))
+  expect_identical(gs[[1]]$double, c(FALSE, TRUE, TRUE, FALSE))
+  cells <- .gui_grid_cells(gs[[1]], 1L, 3L)
+  expect_identical(cells[, 1], c("coal", "gas", "Total"))
+  expect_identical(cells[3, 2:4], c("3.5", "4", "EJ"))
+  expect_identical(.gui_copy_text(gs[[2]], 3L, 1:3, eol = "\n")$text, "Total\t4.0\t2.0\n")
+  expect_identical(.gui_multi_head(m), "trace Comments: None (2 Tables)")
+  m$tables <- m$tables[1]; m$comments <- "fuel trace"
+  expect_identical(.gui_multi_head(m), "trace Comments: fuel trace (1 Table)")
+  expect_length(.gui_grid_sources(sub_table("x", 1:4)), 1L)
+})
+

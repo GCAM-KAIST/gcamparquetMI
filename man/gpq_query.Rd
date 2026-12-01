@@ -34,8 +34,9 @@ or a vector of these.}
 \item{bind}{For several queries: one long table instead of a named list (tidy output).}
 
 \item{on_calculated}{What to do with a calculated query: \code{"recipe"}, \code{"error"} or \code{"skip"}. Recipes
-(\code{\link[=gpq_recipes]{gpq_recipes()}}) run in rgcam output; in tidy and ModelInterface output \code{"recipe"} behaves as \code{"error"} in
-this release.}
+(\code{\link[=gpq_recipes]{gpq_recipes()}}) run in every output; a calculated query without a recipe for its exact text is an error with
+\code{"recipe"}. Tidy output of a recipe keeps values that ModelInterface cannot parse (such as \code{-Inf}), where its
+block is an error line.}
 
 \item{workers}{Number of worker processes (only 1 in this release).}
 

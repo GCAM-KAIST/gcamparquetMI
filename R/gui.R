@@ -133,11 +133,34 @@ gpq_gui <- function(db = NULL, catalog = NULL, port = NULL, launch = TRUE) {
 }
 
 # Run Query's enable rule (DbViewer.java:639-691): enabled with no selection or when every selected node is a query;
-# a group (or the root) disables it. Calculated queries also disable it (no recipe is registered).
+# a group (or the root) disables it. A calculated query runs only when it has a recipe (type "recipe").
 .gui_can_run <- function(selected, tree) {
   if (!length(selected)) return(TRUE)
   types <- .gui_tree_types(tree)[selected]
-  all(!is.na(types) & types == "query")
+  all(!is.na(types) & types %in% c("query", "recipe"))
+}
+
+# Tree node type and tooltip line from a query check (.catalogue_check_xml): native and unsupported queries are
+# "query" (an unsupported one runs and shows its refusal), a calculated query "recipe" when it has one.
+.gui_check_type <- function(ck) switch(ck$kind, recipe = "recipe", calculated = "calculated", "query")
+
+# The recipe line of a catalogue query's tooltip.
+.gui_recipe_line <- function(ck) {
+  if (ck$kind == "recipe") {
+    m <- regmatches(ck$recipe, regexec("^recipe:(.*)@([^@]*)$", ck$recipe))[[1]]
+    return(sprintf("Recipe: %s, version %s", m[2], m[3]))
+  }
+  if (ck$kind == "calculated") return("Calculated query: not run by the engine.")
+  NULL
+}
+
+# The check line shown for pasted and edited queries (gpq_check_query).
+.gui_check_line <- function(ck) {
+  switch(ck$kind,
+         native = "Runs natively.",
+         recipe = sprintf("Runs with recipe %s.", sub("^recipe:(.*)@[^@]*$", "\\1", ck$recipe)),
+         calculated = sprintf("Calculated query without a recipe: %s.", ck$reasons),
+         sprintf("Not supported: %s.", ck$reasons))
 }
 
 # ---- Query tree: QueryTreeModel -----------------------------------------------------------------------------------
@@ -163,9 +186,14 @@ gpq_gui <- function(db = NULL, catalog = NULL, port = NULL, launch = TRUE) {
         if (is.na(p)) next
         s <- .catalogue_spec_node(ch)
         if (!isTRUE(s$valid)) next                            # QueryGenerator.isValid
-        out[[length(out) + 1L]] <- list(id = paste0("q", p), text = s$title, position = unname(p),
-                                        type = if (cat$kind[p] == "calculated") "calculated" else "query",
-                                        tooltip = .gui_tooltip(groups, s$title, s$comments))
+        type <- "query"; extra <- NULL
+        if (cat$kind[p] == "calculated") {
+          ck <- .catalogue_check_xml(cat$xml[p])
+          type <- .gui_check_type(ck)
+          extra <- .gui_recipe_line(ck)
+        }
+        out[[length(out) + 1L]] <- list(id = paste0("q", p), text = s$title, position = unname(p), type = type,
+                                        tooltip = .gui_tooltip(groups, s$title, s$comments, extra))
       }
     }
     out
@@ -173,11 +201,102 @@ gpq_gui <- function(db = NULL, catalog = NULL, port = NULL, launch = TRUE) {
   list(id = "root", text = "queries", type = "group", children = walk(xml2::xml_root(doc), character()))
 }
 
-# DbViewer.createCommentTooltip: the groups, the title and the comments (QueryGenerator.getComments).
-.gui_tooltip <- function(groups, title, comments) {
+# DbViewer.createCommentTooltip: the groups, the title and the comments (QueryGenerator.getComments); `extra`, a line
+# added below (the recipe, or the check of a pasted query).
+.gui_tooltip <- function(groups, title, comments, extra = NULL) {
   cm <- if (is.na(comments) || comments == "") "<i>None</i>" else comments
   paste0("<table cellpadding=\"2\"><tr><td>", paste0(groups, ":<br>", collapse = ""), title,
-         "<br><br>Comments:<br>", cm, "</td></tr></table>")
+         "<br><br>Comments:<br>", cm, if (!is.null(extra)) paste0("<br><br>", .gui_html_escape(extra)),
+         "</td></tr></table>")
+}
+
+.gui_html_escape <- function(x) gsub(">", "&gt;", gsub("<", "&lt;", gsub("&", "&amp;", x, fixed = TRUE), fixed = TRUE), fixed = TRUE)
+
+# ---- Custom queries: paste, the "Pasted queries" group, saving, reload -------------------------------------------
+
+.gui_pasted_group <- "Pasted queries"
+
+# Queries in pasted text: every element with an xPath child (a query element, inside aQuery, queries, queryGroup or
+# ModelInterface's MultipleQuerySelection wrapper). Returns list(xml, title, check) per query; empty when the text is
+# not query XML.
+.gui_paste_queries <- function(text) {
+  doc <- tryCatch(xml2::read_xml(text), error = function(e) NULL)
+  if (is.null(doc)) doc <- tryCatch(xml2::read_xml(paste0("<pasted>", text, "</pasted>")), error = function(e) NULL)
+  if (is.null(doc)) return(list())
+  nodes <- xml2::xml_find_all(doc, "//*[xPath]")
+  lapply(nodes, function(n) {
+    xml <- as.character(n)
+    ck <- .catalogue_check_xml(xml)
+    list(xml = xml, title = ck$title %||% "", check = ck)
+  })
+}
+
+# The tree with the pasted queries as a top-level group (ids "p<k>"); the root reads "queries*" while they are not
+# saved, as ModelInterface marks a modified tree.
+.gui_tree_with_pasted <- function(tree, pasted) {
+  if (!length(pasted)) return(tree)
+  kids <- lapply(seq_along(pasted), function(k) {
+    p <- pasted[[k]]
+    spec <- tryCatch(.evaluate_spec(p$xml), error = function(e) list(comments = NA_character_))
+    list(id = paste0("p", k), text = p$title, type = .gui_check_type(p$check),
+         tooltip = .gui_tooltip(.gui_pasted_group, p$title, spec$comments, .gui_check_line(p$check)))
+  })
+  tree$text <- "queries*"
+  tree$children <- c(tree$children, list(list(id = "gp", text = .gui_pasted_group, type = "group", children = kids)))
+  tree
+}
+
+# Stable keys of tree nodes (group path, title and occurrence), so a selection survives a reload that shifts positions.
+.gui_tree_keys <- function(tree) {
+  tree$text <- "queries"                                     # the root's "queries*" mark is not part of a key
+  keys <- character()
+  rec <- function(n, path) {
+    k <- paste(c(path, n$text), collapse = "\001")
+    keys[[n$id]] <<- k
+    for (ch in n$children) rec(ch, c(path, n$text))
+  }
+  rec(tree, character())
+  v <- unname(keys)
+  stats::setNames(paste0(v, "\002", stats::ave(seq_along(v), v, FUN = seq_along)), names(keys))
+}
+
+# The ids in `new` of the nodes selected in `old`.
+.gui_keep_selection <- function(old, new, selected) {
+  ko <- .gui_tree_keys(old)[selected]
+  kn <- .gui_tree_keys(new)
+  names(kn)[match(ko[!is.na(ko)], kn, nomatch = 0L)]
+}
+
+# File > Save: the query file's text with the pasted queries appended as a "Pasted queries" group just before its
+# closing </queries>; every other byte stays as it was.
+.gui_append_pasted <- function(text, xmls) {
+  ends <- gregexpr("</queries>", text, fixed = TRUE)[[1]]
+  if (ends[1] == -1L) stop("The query file has no closing </queries> tag; nothing was saved.")
+  at <- ends[length(ends)]
+  eol <- if (grepl("\r\n", text, fixed = TRUE)) "\r\n" else "\n"
+  group <- paste0("  <queryGroup name=\"", .gui_pasted_group, "\">", eol,
+                  paste0(gsub("\r?\n", eol, xmls), collapse = eol), eol, "  </queryGroup>", eol)
+  paste0(substr(text, 1L, at - 1L), group, substr(text, at, nchar(text)))
+}
+
+# File > Save As: a new query file holding only the pasted queries.
+.gui_new_query_file <- function(xmls) {
+  .gui_append_pasted("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<queries>\n</queries>\n", xmls)
+}
+
+# Write the query file after File > Save was confirmed: the new text to a temporary file, the current file to the
+# Recycle Bin, then the new file in its place.
+.gui_save_query_file <- function(file, xmls) {
+  text <- rawToChar(readBin(file, "raw", file.size(file)))
+  Encoding(text) <- "UTF-8"
+  text <- .gui_append_pasted(text, enc2utf8(xmls))
+  tmp <- paste0(file, ".tmp")
+  con <- file(tmp, "wb")
+  writeBin(charToRaw(enc2utf8(text)), con)
+  close(con)
+  bin <- .store_recycle(file)
+  if (!file.rename(tmp, file)) stop("Could not write ", file, "; the previous file is in the Recycle Bin.")
+  invisible(bin)
 }
 
 # id -> node (without children) of every node of a tree.
@@ -202,9 +321,49 @@ gpq_gui <- function(db = NULL, catalog = NULL, port = NULL, launch = TRUE) {
 .gui_run_query <- function(store, docs, xml, regions, position, properties) {
   db <- .gui_db(store)
   spec <- .evaluate_spec(xml)
+  fail <- function(e) list(title = spec$title, position = position, regions = regions, table = NULL,
+                           error = conditionMessage(e), refused = TRUE)
+  if (.catalogue_classify(spec$xpath)$kind == "calculated") {
+    # a calculated query runs through its recipe
+    rf <- .gui_recipe_fns()
+    if (is.null(rf)) return(fail(simpleCondition("calculated query: not run by the engine")))
+    return(tryCatch({
+      recipe <- rf$for_query(xml, spec)
+      rf$block(db, as.integer(docs), spec, regions, recipe, properties, position, tidy = FALSE)
+    }, gpq_error = fail))
+  }
   tryCatch(.evaluate_block(db, as.integer(docs), spec, regions, spec$title, properties, position, tidy = FALSE),
-           gpq_error = function(e) list(title = spec$title, position = position, regions = regions, table = NULL,
-                                        error = conditionMessage(e), refused = TRUE))
+           gpq_error = fail)
+}
+
+# The recipe dispatch (R/recipes.R): .recipes_for(xml, spec) gives the recipe or an error saying why there is
+# none, .recipes_block() the block. NULL when these functions are not available.
+.gui_recipe_fns <- function() {
+  ns <- asNamespace("gcamparquetMI")
+  f <- get0(".recipes_for", envir = ns, inherits = FALSE)
+  b <- get0(".recipes_block", envir = ns, inherits = FALSE)
+  if (is.null(f) || is.null(b)) NULL else list(for_query = f, block = b)
+}
+
+# The grids of a result table: one for a ModelInterface table, one per sub-table of ModelInterface's multi-table
+# result (gpq_mi_multi, group="true" queries).
+.gui_grid_sources <- function(table) {
+  if (inherits(table, "gpq_mi_multi")) return(lapply(table$tables, .gui_grid_source))
+  list(.gui_grid_source(table))
+}
+
+# MultiTableModel's title line: "<title> Comments: <comments or None> (<N> Tables)" ("(1 Table)" for one or none).
+.gui_multi_head <- function(table) {
+  n <- length(table$tables)
+  paste0(table$title, " Comments: ", if (is.null(table$comments) || is.na(table$comments)) "None" else table$comments,
+         if (n > 1L) paste0(" (", n, " Tables)") else " (1 Table)")
+}
+
+# Dragging a multi-table tab: MultiTableModel.exportToText with a tab, each sub-table in its grid's sorted order.
+.gui_drag_text_multi <- function(title, table, grids, eol = if (.Platform$OS.type == "windows") "\r\n" else "\n") {
+  lines <- tryCatch(.write_mi_block_lines(list(title = title, table = table), delim = "\t",
+                                          order = lapply(grids, `[[`, "order")), error = function(e) NULL)
+  if (is.null(lines)) NULL else paste0(lines, eol, collapse = "")
 }
 
 # A store opened once per worker.

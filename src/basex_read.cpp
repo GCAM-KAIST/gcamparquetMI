@@ -1,9 +1,8 @@
 // BaseX 9.x (STORAGE 9.0.1) reader: opens a database folder read-only, lists its documents, and reads one scenario
-// document in order (holder elements one by one, every region or other subtree as one sequential range) into the
-// compact id-ordered tree of basex.h, while streaming the serialization into SHA-256. The gcam-compact-nodes-v1
-// rows are then emitted from the tree in batches, already in the node file's (tag, region, id) order, and the
-// lookup rows in id order. Ported from the research prototypes bxscan.cpp and bxread.py
-// (not included here), which follow the BaseX 9.5 sources.
+// document in order (holder elements one by one, every region or other subtree as one sequential range), streaming
+// the serialization into SHA-256 and keeping the elements a scan asks for in the compact arrays of basex.h. The
+// gcam-compact-nodes-v1 rows are then emitted in batches, already in the node file's (tag, region, id) order, and
+// the lookup rows in id order. It follows the BaseX 9.5 sources.
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -283,6 +282,10 @@ struct Db {
 };
 
 // ---- One scenario document -----------------------------------------------------------------------------------------
+// A document is read by scans over its records. The first scan streams the serialization into SHA-256, counts the rows
+// per (tag, region) and keeps every element while the count stays within a row limit (one scan for most documents).
+// A larger document is then read again once per group of (tag, region) keys in the node file's order, keeping only
+// that group's rows, and once per id window for the lookup rows, so that memory stays bounded whatever its size.
 
 enum StepType { OPEN = 0, RANGE = 1, CLOSE = 2 };
 struct Step {
@@ -291,9 +294,12 @@ struct Step {
   int depth;      // depth of the holder, or of the range's root elements
 };
 
+enum Mode { M_FIRST = 0, M_GROUP = 1, M_LOOKUP = 2, M_HASH = 3 };
+
 struct Pending {   // the element whose attribute records are being read
   bool active = false;
-  int64_t row = -1;
+  int64_t row = -1, id = -1;
+  int depth = 0, tag = 0;
   std::vector<std::pair<int, std::string>> attrs;
   size_t nattr = 0;
 };
@@ -301,7 +307,16 @@ struct Pending {   // the element whose attribute records are being read
 struct Open {
   int64_t pre, end;
   bool has_child, has_text;
-  int64_t row;
+  int64_t row, id;
+  int tag;
+};
+
+// The elements at depths 2 to 5 on the current path (their ids and names give d2_id..d5_id, region and level3..5).
+struct Ctx {
+  int32_t parent;   // context of the ancestor one level up, -1 at depth 2
+  int32_t id;
+  uint32_t name;    // vals code + 1, 0 = no name
+  uint8_t depth, region;
 };
 
 class DocReader {
@@ -310,22 +325,42 @@ class DocReader {
   int64_t doc_pre = 0, doc_end = 0;
   std::string doc_name;
   std::vector<Step> plan;
-  int64_t next_id = 0;
-  XmlSink sink;
-  std::unique_ptr<Tree> tree;   // null when only the serialization is hashed
-  std::vector<Open> hstack, st;
-  std::vector<int64_t> tag_count;
-  std::vector<uint32_t> elem_code;   // element name id -> tree tag code + 1
   int64_t cap = 16000000;
+  // scan state
+  Mode mode = M_HASH;
+  bool hashing = false, keep_all = false, ctx_on = false;
+  int64_t limit = 0, next_id = 0, reserve_rows = 0;
+  XmlSink sink;
+  std::vector<Open> hstack, st;
   Pending pend;
   std::string v, tmp, js, ord;
-  bool done = false;
+  // kept rows: the tree's columns plus id, parent, end (-1 for a leaf) and context
+  std::unique_ptr<Tree> tree;
+  std::vector<int32_t> kid, kparent, kend, kctx;
+  std::vector<Ctx> ctxs;
+  int32_t ctx_stack[6];
+  std::vector<uint32_t> elem_code;   // element name id -> tree tag code + 1
+  // filters
+  std::vector<char> group_tag;                 // per element name id: some key of the group has this tag
+  std::unordered_map<uint64_t, char> group_keys;
+  int64_t lw_a = 0, lw_b = 0;
+  // results of the first scan
+  bool first_done = false;
   std::string sha;
   uint64_t bytes = 0;
+  int64_t elements = 0;
+  std::vector<int64_t> tag_count;
+  Dict regions;                                // names of depth-2 region elements
+  uint32_t cur_region = 0;                     // regions code + 1 of the current depth-2 ancestor
+  std::unordered_map<uint64_t, int64_t> key_count;
+  std::vector<char> year_seen;
+  std::vector<std::string> region_names;       // depth 2, type "region"
+  bool mv_found = false, mv_has = false;
+  std::string mv_text;
+  int region_tag = -1;
 
-  void open(const std::string& folder, int64_t dpre, bool build_tree, double cap_records) {
+  void open(const std::string& folder, int64_t dpre, double cap_records) {
     db.open(folder);
-    if (build_tree) tree.reset(new Tree());
     cap = (int64_t) cap_records;
     doc_pre = dpre;
     const unsigned char* r = db.tbl.at(dpre);
@@ -333,8 +368,7 @@ class DocReader {
     doc_end = dpre + rsize(r);
     uint64_t ref = ref40(r);
     db.value(ref, false, doc_name);
-    tag_count.assign(db.inf.elem.size(), 0);
-    elem_code.assign(db.inf.elem.size(), 0);
+    for (size_t k = 1; k < db.inf.elem.size(); k++) if (db.inf.elem[k] == "region") region_tag = (int) k;
     int64_t root = dpre + 1;
     if (root >= doc_end) refuse("the document is empty");
     const unsigned char* rr = db.tbl.at(root);
@@ -344,6 +378,7 @@ class DocReader {
     plan_holder(root, 0);
     coalesce();
   }
+  int64_t records() const { return doc_end - doc_pre; }
 
   // ---- planning: elements at depth 0 and 1 (and subtrees above the record cap) are read one by one as holders;
   // everything else is read as sequential ranges of whole subtrees
@@ -403,24 +438,61 @@ class DocReader {
     plan.swap(out);
   }
 
+  // ---- kept rows
+  void drop_kept() {
+    tree.reset(new Tree());
+    std::vector<int32_t>().swap(kid);
+    std::vector<int32_t>().swap(kparent);
+    std::vector<int32_t>().swap(kend);
+    std::vector<int32_t>().swap(kctx);
+    std::vector<Ctx>().swap(ctxs);
+    std::fill(elem_code.begin(), elem_code.end(), 0);
+  }
+  void reserve_kept(int64_t k) {
+    Tree& t = *tree;
+    t.tag.reserve(k); t.depth.reserve(k); t.flags.reserve(k); t.name.reserve(k); t.aset.reserve(k);
+    t.text.reserve(k); t.year.reserve(k); t.value.reserve(k);
+    kid.reserve(k); kparent.reserve(k); kend.reserve(k); kctx.reserve(k);
+  }
+  void pop_kept() {
+    Tree& t = *tree;
+    t.tag.pop_back(); t.depth.pop_back(); t.flags.pop_back(); t.name.pop_back(); t.aset.pop_back();
+    t.text.pop_back(); t.year.pop_back(); t.value.pop_back();
+    t.n--; t.filled--;
+    kid.pop_back(); kparent.pop_back(); kend.pop_back(); kctx.pop_back();
+  }
+  bool wants(int tag, int64_t id) const {
+    if (mode == M_FIRST) return keep_all;
+    if (mode == M_GROUP) return group_tag[tag] != 0;
+    if (mode == M_LOOKUP) return id >= lw_a && id < lw_b;
+    return false;
+  }
+
   // ---- elements
-  void begin_elem(const unsigned char* r, int depth) {
+  void begin_elem(const unsigned char* r, int depth, int64_t parent_id) {
     int tag = rname(r);
     if ((r[1] >> 7) || r[3]) refuse("the document uses XML namespaces, which the v1 format does not store");
     if (tag <= 0 || (size_t) tag >= db.inf.elem.size()) refuse("unknown element name id");
     const std::string& tn = db.inf.elem[tag];
     if (tn.find(':') != std::string::npos) refuse("the document uses XML namespaces, which the v1 format does not store");
     if (depth > 255) refuse("the document is deeper than 255 levels");
-    next_id++;
+    int64_t id = next_id++;
     if (next_id > 2147483647LL) refuse("the document has more than 2^31 elements");
-    tag_count[tag]++;
-    sink.start(tn);
+    if (mode == M_FIRST) tag_count[tag]++;
+    if (hashing) sink.start(tn);
     pend.active = true;
     pend.nattr = 0;
     pend.row = -1;
-    if (tree) {
+    pend.id = id;
+    pend.depth = depth;
+    pend.tag = tag;
+    if (wants(tag, id)) {
       if (!elem_code[tag]) elem_code[tag] = tree->tags.get(tn) + 1;
       pend.row = tree->push((uint16_t) (elem_code[tag] - 1), (uint8_t) depth);
+      kid.push_back((int32_t) id);
+      kparent.push_back((int32_t) parent_id);
+      kend.push_back(-1);
+      kctx.push_back(depth > 5 ? ctx_stack[5] : -1);
     }
   }
   void add_attr(const unsigned char* r) {
@@ -432,21 +504,64 @@ class DocReader {
     if (pend.nattr == pend.attrs.size()) pend.attrs.emplace_back();
     auto& a = pend.attrs[pend.nattr++];
     a.first = nm;
-    db.value(ref40(r), true, a.second);
-    sink.attr(an, a.second.data(), a.second.size());
+    bool need = hashing || pend.row >= 0 || (an == "name" && pend.depth >= 2 && pend.depth <= 5 && ctx_on);
+    if (need) db.value(ref40(r), true, a.second);
+    else a.second.clear();
+    if (hashing) sink.attr(an, a.second.data(), a.second.size());
   }
   // name, type, unit, year, vintage; the others as JSON in attribute order, then non-integer year and vintage
   void finish_attrs() {
     if (!pend.active) return;
     pend.active = false;
-    if (pend.row < 0) return;
+    const std::string* nm = nullptr;
+    const std::string* type = nullptr;
+    for (size_t k = 0; k < pend.nattr; k++) {
+      const std::string& an = db.inf.attr[pend.attrs[k].first];
+      if (an == "name") nm = &pend.attrs[k].second;
+      else if (an == "type") type = &pend.attrs[k].second;
+    }
+    int d = pend.depth;
+    if (d == 2) {
+      cur_region = ((mode == M_FIRST || mode == M_GROUP) && pend.tag == region_tag && nm) ? regions.get(*nm) + 1 : 0;
+    }
+    if (mode == M_FIRST) {
+      uint64_t key = ((uint64_t) pend.tag << 32) | (d >= 2 ? cur_region : 0);
+      key_count[key]++;
+      if (d == 2 && type && *type == "region" && nm) region_names.push_back(*nm);
+    }
+    if (mode == M_GROUP && pend.row >= 0) {
+      uint64_t key = ((uint64_t) pend.tag << 32) | (d >= 2 ? cur_region : 0);
+      if (!group_keys.count(key)) {
+        pop_kept();
+        pend.row = -1;
+        if (!st.empty() && st.back().id == pend.id) st.back().row = -1;   // its open entry no longer has a row
+      }
+    }
+    // context of an element at depth 2 to 5
+    int32_t own_ctx = -1;
+    if (ctx_on && d >= 2 && d <= 5) {
+      Ctx c;
+      c.parent = d > 2 ? ctx_stack[d - 1] : -1;
+      c.id = (int32_t) pend.id;
+      c.name = nm ? tree->vals.get(*nm) + 1 : 0;
+      c.depth = (uint8_t) d;
+      c.region = d == 2 && pend.tag == region_tag;
+      own_ctx = (int32_t) ctxs.size();
+      ctxs.push_back(c);
+      ctx_stack[d] = own_ctx;
+    }
+    if (pend.row < 0) {
+      if (mode == M_FIRST) note_year();
+      return;
+    }
     Tree& t = *tree;
     int64_t row = pend.row;
+    if (own_ctx >= 0) kctx[row] = own_ctx;
     js.clear();
     ord.clear();
     const std::string* yr = nullptr;
     const std::string* vt = nullptr;
-    uint32_t type = 0, unit = 0;
+    uint32_t type_c = 0, unit_c = 0;
     int nother = 0;
     for (size_t k = 0; k < pend.nattr; k++) {
       const std::string& an = db.inf.attr[pend.attrs[k].first];
@@ -454,8 +569,8 @@ class DocReader {
       if (k) ord.push_back(',');
       ord.append(an);
       if (an == "name") t.name[row] = t.vals.get(av) + 1;
-      else if (an == "type") type = t.vals.get(av) + 1;
-      else if (an == "unit") unit = t.vals.get(av) + 1;
+      else if (an == "type") type_c = t.vals.get(av) + 1;
+      else if (an == "unit") unit_c = t.vals.get(av) + 1;
       else if (an == "year") yr = &av;
       else if (an == "vintage") vt = &av;
       else {
@@ -488,21 +603,50 @@ class DocReader {
     uint32_t other = 0;
     if (nother) { js.push_back('}'); other = t.others.get(js) + 1; }
     uint32_t order = pend.nattr ? t.orders.get(ord) + 1 : 0;
-    t.aset[row] = t.aset_of(ASet{type, unit, other, order, vint});
+    t.aset[row] = t.aset_of(ASet{type_c, unit_c, other, order, vint});
+    if (mode == M_FIRST) note_year();
   }
-  void set_text(int64_t row, const unsigned char* r) {
+  // years of the whole document (from the first scan, kept or not)
+  void note_year() {
+    for (size_t k = 0; k < pend.nattr; k++) {
+      if (db.inf.attr[pend.attrs[k].first] != "year") continue;
+      const std::string& yv = pend.attrs[k].second;
+      int iv;
+      if (canon_int16(yv.data(), yv.size(), iv)) year_seen[iv + 32768] = 1;
+    }
+  }
+  void set_text(int64_t row, int depth, int tag, const unsigned char* r) {
+    bool first_mv = mode == M_FIRST && !mv_found && depth == 1 && db.inf.elem[tag] == "model-version";
+    if (!hashing && row < 0 && !first_mv) return;
     db.value(ref40(r), false, v);
-    sink.text(v.data(), v.size());
+    if (hashing) sink.text(v.data(), v.size());
+    double x;
+    bool num = py_float(v.data(), v.size(), x);
+    bool keep_text = !num;
+    if (num) { py_repr(x, tmp); keep_text = tmp != v; }
+    if (first_mv) { mv_found = true; mv_has = keep_text; mv_text = v; }
     if (row < 0) return;
     Tree& t = *tree;
-    double x;
-    if (py_float(v.data(), v.size(), x)) {
-      t.value[row] = x;
-      t.flags[row] |= F_VALUE;
-      py_repr(x, tmp);
-      if (tmp != v) t.text[row] = t.texts.get(v) + 1;
-    } else {
-      t.text[row] = t.texts.get(v) + 1;
+    if (num) { t.value[row] = x; t.flags[row] |= F_VALUE; }
+    if (keep_text) t.text[row] = t.texts.get(v) + 1;
+  }
+  void close_elem(const Open& o) {
+    if (hashing) sink.end();
+    if (o.row < 0) return;
+    if (o.has_child) kend[o.row] = (int32_t) next_id;
+    else if (mode == M_LOOKUP) {   // the lookup keeps only elements with children; a leaf is the last row
+      if (kid.empty() || kid.back() != o.id) refuse("lookup rows out of order");
+      pop_kept();
+    }
+  }
+  void check_limit() {
+    if (mode == M_FIRST && keep_all && (int64_t) kid.size() > limit) {   // too large to keep whole: count only
+      keep_all = false;
+      ctx_on = false;
+      drop_kept();
+      for (auto& o : hstack) o.row = -1;
+      for (auto& o : st) o.row = -1;
+      pend.row = -1;
     }
   }
 
@@ -511,9 +655,9 @@ class DocReader {
     int64_t p = s.a;
     unsigned char r[16];
     std::memcpy(r, db.tbl.at(p), 16);
-    if (!hstack.empty()) hstack.back().has_child = true;
-    begin_elem(r, s.depth);
-    int64_t row = pend.row;
+    int64_t parent = -1;
+    if (!hstack.empty()) { hstack.back().has_child = true; parent = hstack.back().id; }
+    begin_elem(r, s.depth, parent);
     int64_t ae = attr_end(p), end = p + rsize(r);
     for (int64_t q = p + 1; q < ae; q++) {
       unsigned char a[16];
@@ -521,36 +665,39 @@ class DocReader {
       add_attr(a);
     }
     finish_attrs();
+    int64_t row = pend.row;
     if (ae < end) {
       unsigned char c[16];
       std::memcpy(c, db.tbl.at(ae), 16);
-      if (rkind(c) == BX_TEXT) set_text(row, c);
+      if (rkind(c) == BX_TEXT) set_text(row, s.depth, pend.tag, c);
     }
-    hstack.push_back(Open{p, end, false, false, row});
+    hstack.push_back(Open{p, end, false, false, row, pend.id, pend.tag});
   }
   void holder_close() {
+    Open o = hstack.back();
     hstack.pop_back();
-    sink.end();
+    close_elem(o);
   }
 
   // ---- a range of whole subtrees, read sequentially
   void scan(const Step& s) {
     st.clear();
     for (int64_t p = s.a; p < s.b; p++) {
-      if ((p & 0xFFFFF) == 0) Rcpp::checkUserInterrupt();
+      if ((p & 0xFFFFF) == 0) { Rcpp::checkUserInterrupt(); check_limit(); }
       const unsigned char* r = db.tbl.rec(p);
       int k = rkind(r);
       if (k != BX_ATTR) {
         finish_attrs();
-        while (!st.empty() && st.back().end <= p) { st.pop_back(); sink.end(); }
+        while (!st.empty() && st.back().end <= p) { Open o = st.back(); st.pop_back(); close_elem(o); }
       }
       if (k == BX_ELEM) {
         if (st.empty() && hstack.empty()) refuse("unexpected node structure");
         Open& par = st.empty() ? hstack.back() : st.back();
         if (p - rdist(r) != par.pre) refuse("unexpected node structure");
         par.has_child = true;
-        begin_elem(r, s.depth + (int) st.size());
-        st.push_back(Open{p, p + rsize(r), false, false, pend.row});
+        int64_t parent = par.id;
+        begin_elem(r, s.depth + (int) st.size(), parent);
+        st.push_back(Open{p, p + rsize(r), false, false, pend.row, pend.id, pend.tag});
       } else if (k == BX_ATTR) {
         int64_t dd = rdist(r);   // stored in 5 bits: 31 means "31 or more"
         if (!pend.active || st.empty() || (dd < 31 && p - dd != st.back().pre)) refuse("unexpected attribute record");
@@ -561,7 +708,7 @@ class DocReader {
         if (t.has_child || t.has_text) refuse("an element has text after a child element (mixed content is not "
                                               "stored by the v1 format)");
         t.has_text = true;
-        set_text(t.row, r);
+        set_text(t.row, s.depth + (int) st.size() - 1, t.tag, r);
       } else if (k == BX_COMM || k == BX_PI) {
         refuse("the document holds comments or processing instructions, which the v1 format does not store");
       } else {
@@ -571,25 +718,58 @@ class DocReader {
     finish_attrs();
     while (!st.empty()) {
       if (st.back().end > s.b) refuse("unexpected node structure");
+      Open o = st.back();
       st.pop_back();
-      sink.end();
+      close_elem(o);
     }
   }
 
-  void run() {
+  // One scan of the document in the given mode.
+  void run(Mode m) {
+    mode = m;
+    hashing = m == M_FIRST || m == M_HASH;
+    next_id = 0;
+    hstack.clear();
+    st.clear();
+    pend = Pending();
+    cur_region = 0;
+    for (int d = 0; d < 6; d++) ctx_stack[d] = -1;
+    if (m == M_FIRST) {
+      tag_count.assign(db.inf.elem.size(), 0);
+      key_count.clear();
+      year_seen.assign(65536, 0);
+      region_names.clear();
+      regions = Dict();
+      mv_found = false;
+    }
+    elem_code.assign(db.inf.elem.size(), 0);
+    drop_kept();
+    // room for the rows this scan keeps, reserved once: growing eight arrays by doubling in step would briefly need
+    // twice their size
+    int64_t want = m == M_FIRST && keep_all ? std::min<int64_t>(limit, (int64_t) (records() / 3.5 * 1.15) + 1024)
+                 : m == M_GROUP ? reserve_rows
+                 : m == M_LOOKUP ? (int64_t) ((lw_b - lw_a) * 0.35) + 1024 : 0;
+    if (want > 0) reserve_kept(want);
+    ctx_on = m == M_GROUP || (m == M_FIRST && keep_all);
     for (const Step& s : plan) {
       if (s.type == OPEN) holder_open(s);
       else if (s.type == CLOSE) holder_close();
       else scan(s);
+      check_limit();
     }
     if (!hstack.empty()) refuse("unexpected node structure");
-    sha = sink.finish();
-    bytes = sink.bytes();
-    done = true;
+    if (hashing) {
+      sha = sink.finish();
+      bytes = sink.bytes();
+      sink = XmlSink();
+    }
+    if (m == M_FIRST) { elements = next_id; first_done = true; }
+    tree->n = (int64_t) kid.size();
+    tree->filled = tree->n;
   }
 };
 
-// ---- Rows from the tree ---------------------------------------------------------------------------------------------
+// ---- Rows from the kept elements ------------------------------------------------------------------------------------
 
 // Factor codes whose levels are only the strings a batch uses.
 struct Levels {
@@ -628,112 +808,109 @@ List as_frame(List cols, const std::vector<std::string>& names, R_xlen_t n) {
   return cols;
 }
 
+// Emits the kept rows: node rows in (tag, region, id) order, lookup rows (elements with children) in id order.
 class Emitter {
  public:
-  Tree* t = nullptr;
+  DocReader* d = nullptr;
   int64_t n = 0;
-  std::vector<int32_t> parent, end, order;
-  int32_t region_tag = -1, nregion = 0;
-  std::vector<int32_t> region_rank;   // per vals code
+  std::vector<int32_t> order;
   int64_t node_pos = 0, look_pos = 0;
+  bool ready = false;
 
-  int64_t anc2(int64_t k) const {   // the ancestor (or self) at depth 2
-    while (t->depth[k] > 2) k = parent[k];
-    return k;
-  }
-  int32_t rrank(int64_t k) const {
-    if (t->depth[k] < 2) return nregion;
-    int64_t a = anc2(k);
-    if (t->tag[a] != region_tag || !t->name[a]) return nregion;
-    return region_rank[t->name[a] - 1];
-  }
-
-  void prepare(Tree& tr) {
-    t = &tr;
-    n = tr.n;
-    parent.assign(n, -1);
-    end.assign(n, 0);
-    std::vector<int32_t> stk;
-    for (int64_t k = 0; k < n; k++) {
-      size_t d = tr.depth[k];
-      if (d > stk.size() || (k > 0 && d == 0)) refuse("node depths do not describe one document in id order");
-      while (stk.size() > d) { end[stk.back()] = (int32_t) k; stk.pop_back(); }
-      parent[k] = d ? stk[d - 1] : -1;
-      stk.push_back((int32_t) k);
+  // ancestors at depths 2..5 of a kept row (from its context chain)
+  void chain(int64_t r, int32_t* aid, uint32_t* aname, uint32_t& region) const {
+    for (int k = 0; k < 6; k++) { aid[k] = -1; aname[k] = 0; }
+    region = 0;
+    for (int32_t c = d->kctx[r]; c >= 0; c = d->ctxs[c].parent) {
+      const Ctx& x = d->ctxs[c];
+      aid[x.depth] = x.id;
+      aname[x.depth] = x.name;
+      if (x.depth == 2 && x.region) region = x.name;
     }
-    while (!stk.empty()) { end[stk.back()] = (int32_t) n; stk.pop_back(); }
-    // tags and regions in byte order (std::string compares bytes as unsigned char)
+  }
+
+  void prepare(DocReader& rd) {
+    d = &rd;
+    Tree& tr = *rd.tree;
+    n = tr.n;
+    node_pos = look_pos = 0;
     size_t T = tr.tags.keys.size();
     std::vector<uint32_t> ti(T);
     for (size_t i = 0; i < T; i++) ti[i] = (uint32_t) i;
     std::sort(ti.begin(), ti.end(), [&](uint32_t a, uint32_t b) { return tr.tags.keys[a] < tr.tags.keys[b]; });
     std::vector<int32_t> tag_rank(T);
     for (size_t i = 0; i < T; i++) tag_rank[ti[i]] = (int32_t) i;
-    auto it = tr.tags.map.find("region");
-    region_tag = it == tr.tags.map.end() ? -1 : (int32_t) it->second;
+    // regions of the kept rows, ranked in byte order with missing last (found with a seen-table, and recomputed per
+    // row below rather than stored, to keep the peak low)
+    std::vector<char> seen(tr.vals.keys.size() + 1, 0);
     std::vector<uint32_t> rn;
-    for (int64_t k = 0; k < n; k++)
-      if (tr.depth[k] == 2 && (int32_t) tr.tag[k] == region_tag && tr.name[k]) rn.push_back(tr.name[k] - 1);
-    std::sort(rn.begin(), rn.end());
-    rn.erase(std::unique(rn.begin(), rn.end()), rn.end());
+    int32_t aid[6];
+    uint32_t aname[6];
+    auto region_of = [&](int64_t r) -> uint32_t {
+      uint32_t reg = 0;
+      if (tr.depth[r] >= 2) chain(r, aid, aname, reg);
+      return reg;
+    };
+    for (int64_t r = 0; r < n; r++) {
+      uint32_t reg = region_of(r);
+      if (reg && !seen[reg]) { seen[reg] = 1; rn.push_back(reg - 1); }
+    }
     std::sort(rn.begin(), rn.end(), [&](uint32_t a, uint32_t b) { return tr.vals.keys[a] < tr.vals.keys[b]; });
-    region_rank.assign(tr.vals.keys.size(), 0);
-    for (size_t i = 0; i < rn.size(); i++) region_rank[rn[i]] = (int32_t) i;
-    nregion = (int32_t) rn.size();
-    // counting sort by (tag, region with missing last); ids stay ascending within each key
-    int64_t K = (int64_t) T * (nregion + 1);
+    int32_t nreg = (int32_t) rn.size();
+    std::vector<int32_t> rank(tr.vals.keys.size() + 1, nreg);
+    for (size_t i = 0; i < rn.size(); i++) rank[rn[i] + 1] = (int32_t) i;
+    std::vector<char>().swap(seen);
+    auto key = [&](int64_t r) -> int64_t {
+      return (int64_t) tag_rank[tr.tag[r]] * (nreg + 1) + rank[region_of(r)];
+    };
+    int64_t K = (int64_t) T * (nreg + 1);
     std::vector<int64_t> cnt(K + 1, 0);
-    for (int64_t k = 0; k < n; k++) cnt[(int64_t) tag_rank[tr.tag[k]] * (nregion + 1) + rrank(k) + 1]++;
+    for (int64_t r = 0; r < n; r++) cnt[key(r) + 1]++;
     for (int64_t i = 0; i < K; i++) cnt[i + 1] += cnt[i];
     order.assign(n, 0);
-    for (int64_t k = 0; k < n; k++) order[cnt[(int64_t) tag_rank[tr.tag[k]] * (nregion + 1) + rrank(k)]++] = (int32_t) k;
+    for (int64_t r = 0; r < n; r++) order[cnt[key(r)]++] = (int32_t) r;
+    ready = true;
   }
 
-  bool has_child(int64_t k) const { return k + 1 < n && t->depth[k + 1] > t->depth[k]; }
-
-  // The next batch of node-file rows, in (tag, region, id) order; NULL when done.
   SEXP nodes(int64_t maxrows) {
     int64_t m = std::min<int64_t>(maxrows, n - node_pos);
     if (m <= 0) return R_NilValue;
-    Tree& tr = *t;
+    Tree& tr = *d->tree;
     Levels ltag(&tr.tags), lval(&tr.vals), loth(&tr.others), lord(&tr.orders), ltxt(&tr.texts);
     IntegerVector c_parent(m), c_depth(m), c_tag(m), c_name(m), c_type(m), c_year(m), c_vintage(m), c_unit(m),
         c_other(m), c_order(m), c_text(m), c_region(m), c_l3(m), c_l4(m), c_l5(m), c_id(m), c_end(m), c_d2(m),
         c_d3(m), c_d4(m), c_d5(m);
     NumericVector c_value(m);
+    int32_t aid[6];
+    uint32_t aname[6];
+    uint32_t reg;
     for (int64_t i = 0; i < m; i++) {
-      int64_t k = order[node_pos + i];
-      int d = tr.depth[k];
-      int64_t anc[6] = {-1, -1, -1, -1, -1, -1};
-      for (int64_t x = k;;) {
-        int dx = tr.depth[x];
-        if (dx <= 5) anc[dx] = x;
-        if (dx <= 2) break;
-        x = parent[x];
-      }
-      const ASet* a = tr.aset[k] ? &tr.asets[tr.aset[k] - 1] : nullptr;
-      c_parent[i] = parent[k];
-      c_depth[i] = d;
-      c_tag[i] = ltag.code(tr.tag[k] + 1);
-      c_name[i] = lval.code(tr.name[k]);
+      int64_t r = order[node_pos + i];
+      int dp = tr.depth[r];
+      chain(r, aid, aname, reg);
+      const ASet* a = tr.aset[r] ? &tr.asets[tr.aset[r] - 1] : nullptr;
+      c_parent[i] = d->kparent[r];
+      c_depth[i] = dp;
+      c_tag[i] = ltag.code(tr.tag[r] + 1);
+      c_name[i] = lval.code(tr.name[r]);
       c_type[i] = lval.code(a ? a->type : 0);
-      c_year[i] = (tr.flags[k] & F_YEAR) ? tr.year[k] : NA_INTEGER;
+      c_year[i] = (tr.flags[r] & F_YEAR) ? tr.year[r] : NA_INTEGER;
       c_vintage[i] = a && a->vintage != NA_INT32 ? a->vintage : NA_INTEGER;
       c_unit[i] = lval.code(a ? a->unit : 0);
       c_other[i] = loth.code(a ? a->other : 0);
       c_order[i] = lord.code(a ? a->order : 0);
-      c_value[i] = (tr.flags[k] & F_VALUE) ? tr.value[k] : NA_REAL;
-      c_text[i] = ltxt.code(tr.text[k]);
-      c_region[i] = d >= 2 && (int32_t) tr.tag[anc[2]] == region_tag ? lval.code(tr.name[anc[2]]) : NA_INTEGER;
-      c_l3[i] = d >= 3 ? lval.code(tr.name[anc[3]]) : NA_INTEGER;
-      c_l4[i] = d >= 4 ? lval.code(tr.name[anc[4]]) : NA_INTEGER;
-      c_l5[i] = d >= 5 ? lval.code(tr.name[anc[5]]) : NA_INTEGER;
-      c_id[i] = (int) k;
-      c_end[i] = has_child(k) ? end[k] : NA_INTEGER;
-      c_d2[i] = d > 2 ? (int) anc[2] : -1;
-      c_d3[i] = d > 3 ? (int) anc[3] : -1;
-      c_d4[i] = d > 4 ? (int) anc[4] : -1;
-      c_d5[i] = d > 5 ? (int) anc[5] : -1;
+      c_value[i] = (tr.flags[r] & F_VALUE) ? tr.value[r] : NA_REAL;
+      c_text[i] = ltxt.code(tr.text[r]);
+      c_region[i] = dp >= 2 ? lval.code(reg) : NA_INTEGER;
+      c_l3[i] = dp >= 3 ? lval.code(aname[3]) : NA_INTEGER;
+      c_l4[i] = dp >= 4 ? lval.code(aname[4]) : NA_INTEGER;
+      c_l5[i] = dp >= 5 ? lval.code(aname[5]) : NA_INTEGER;
+      c_id[i] = d->kid[r];
+      c_end[i] = d->kend[r] >= 0 ? d->kend[r] : NA_INTEGER;
+      c_d2[i] = dp > 2 ? aid[2] : -1;
+      c_d3[i] = dp > 3 ? aid[3] : -1;
+      c_d4[i] = dp > 4 ? aid[4] : -1;
+      c_d5[i] = dp > 5 ? aid[5] : -1;
     }
     node_pos += m;
     List cols(22);
@@ -749,34 +926,33 @@ class Emitter {
     return as_frame(cols, nm, m);
   }
 
-  // The next batch of lookup rows (elements with child elements) in id order; NULL when done.
   SEXP lookup(int64_t maxrows) {
-    std::vector<int64_t> ids;
-    while (look_pos < n && (int64_t) ids.size() < maxrows) {
-      if (has_child(look_pos)) ids.push_back(look_pos);
+    std::vector<int64_t> rows;
+    while (look_pos < n && (int64_t) rows.size() < maxrows) {
+      if (d->kend[look_pos] >= 0) rows.push_back(look_pos);
       look_pos++;
     }
-    if (ids.empty()) return R_NilValue;
-    Tree& tr = *t;
-    R_xlen_t m = (R_xlen_t) ids.size();
+    if (rows.empty()) return R_NilValue;
+    Tree& tr = *d->tree;
+    R_xlen_t m = (R_xlen_t) rows.size();
     Levels ltag(&tr.tags), lval(&tr.vals), loth(&tr.others), ltxt(&tr.texts);
     IntegerVector c_id(m), c_parent(m), c_tag(m), c_type(m), c_name(m), c_year(m), c_vintage(m), c_unit(m),
         c_other(m), c_text(m);
     NumericVector c_value(m);
     for (R_xlen_t i = 0; i < m; i++) {
-      int64_t k = ids[i];
-      const ASet* a = tr.aset[k] ? &tr.asets[tr.aset[k] - 1] : nullptr;
-      c_id[i] = (int) k;
-      c_parent[i] = parent[k];
-      c_tag[i] = ltag.code(tr.tag[k] + 1);
+      int64_t r = rows[i];
+      const ASet* a = tr.aset[r] ? &tr.asets[tr.aset[r] - 1] : nullptr;
+      c_id[i] = d->kid[r];
+      c_parent[i] = d->kparent[r];
+      c_tag[i] = ltag.code(tr.tag[r] + 1);
       c_type[i] = lval.code(a ? a->type : 0);
-      c_name[i] = lval.code(tr.name[k]);
-      c_year[i] = (tr.flags[k] & F_YEAR) ? tr.year[k] : NA_INTEGER;
+      c_name[i] = lval.code(tr.name[r]);
+      c_year[i] = (tr.flags[r] & F_YEAR) ? tr.year[r] : NA_INTEGER;
       c_vintage[i] = a && a->vintage != NA_INT32 ? a->vintage : NA_INTEGER;
       c_unit[i] = lval.code(a ? a->unit : 0);
       c_other[i] = loth.code(a ? a->other : 0);
-      c_value[i] = (tr.flags[k] & F_VALUE) ? tr.value[k] : NA_REAL;
-      c_text[i] = ltxt.code(tr.text[k]);
+      c_value[i] = (tr.flags[r] & F_VALUE) ? tr.value[r] : NA_REAL;
+      c_text[i] = ltxt.code(tr.text[r]);
     }
     List cols(11);
     cols[0] = c_id; cols[1] = c_parent; cols[2] = as_factor(c_tag, ltag); cols[3] = as_factor(c_type, lval);
@@ -791,6 +967,8 @@ class Emitter {
 struct Session {
   DocReader reader;
   Emitter emit;
+  std::vector<std::vector<uint64_t>> groups;   // keys of each group, from .basex_read_groups()
+  std::vector<int64_t> group_rows;
 };
 
 SEXP tag_levels(const Inf& inf) {
@@ -878,12 +1056,12 @@ DataFrame basex_read_docs(std::string folder) {
   }
 }
 
-// Open one document. `tree = FALSE` only streams the serialization (for hashing a database read back).
+// Open one document for scanning.
 // [[Rcpp::export(.basex_read_open)]]
-SEXP basex_read_open(std::string folder, double doc_pre, bool tree = true, double cap = 16e6) {
+SEXP basex_read_open(std::string folder, double doc_pre, double cap = 16e6) {
   try {
     std::unique_ptr<Session> s(new Session());
-    s->reader.open(folder, (int64_t) doc_pre, tree, cap);
+    s->reader.open(folder, (int64_t) doc_pre, cap);
     XPtr<Session> xp(s.release(), true);
     return xp;
   } catch (std::exception& e) {
@@ -891,83 +1069,149 @@ SEXP basex_read_open(std::string folder, double doc_pre, bool tree = true, doubl
   }
 }
 
-// Read the whole document. Returns the serialization hash and size, the element count and rows per tag, and (with
-// a tree) the dataset facts: years, region names (depth 2, type "region") and the model-version text.
-// [[Rcpp::export(.basex_read_run)]]
-List basex_read_run(SEXP xp_) {
+// One scan of the document.
+// "first": serialization hash, rows per tag and per (tag, region), and the dataset facts; every element is kept when
+//   `a` > 0 and the document has at most `a` elements (kept_all = TRUE).
+// "group": keeps the rows of group `a` from .basex_read_groups(). "lookup": keeps the elements with children whose
+//   id is in [a, b). "hash": the serialization hash only (a database read back).
+// [[Rcpp::export(.basex_read_scan)]]
+List basex_read_scan(SEXP xp_, std::string mode, double a = 0, double b = 0) {
   XPtr<Session> s(xp_);
   try {
     DocReader& d = s->reader;
-    if (!d.done) d.run();
-    NumericVector counts(d.tag_count.begin() + 1, d.tag_count.end());
-    counts.attr("names") = tag_levels(d.db.inf);
-    List out = List::create(_["sha256"] = d.sha, _["bytes"] = (double) d.bytes, _["elements"] = (double) d.next_id,
-                            _["document"] = String(d.doc_name, CE_UTF8), _["tag_counts"] = counts);
-    if (d.tree) {
-      Tree& t = *d.tree;
+    s->emit.ready = false;
+    if (mode == "first") {
+      d.limit = (int64_t) a;
+      d.keep_all = a > 0;
+      d.run(M_FIRST);
+      NumericVector counts(d.tag_count.begin() + 1, d.tag_count.end());
+      counts.attr("names") = tag_levels(d.db.inf);
       std::vector<int> years;
-      std::vector<std::string> regions;
-      std::vector<char> seen(65536, 0);
-      auto rt = t.vals.map.find("region");
-      uint32_t region_type = rt == t.vals.map.end() ? 0 : rt->second + 1;
+      for (int y = 0; y < 65536; y++) if (d.year_seen[y]) years.push_back(y - 32768);
+      std::vector<std::string> rg = d.region_names;
+      std::sort(rg.begin(), rg.end());
+      rg.erase(std::unique(rg.begin(), rg.end()), rg.end());
+      CharacterVector regions(rg.size());
+      for (size_t i = 0; i < rg.size(); i++) regions[i] = String(rg[i], CE_UTF8);
       CharacterVector mv(1);
-      mv[0] = NA_STRING;
-      bool mv_found = false;
-      auto mt = t.tags.map.find("model-version");
-      for (int64_t k = 0; k < t.n; k++) {
-        if (t.flags[k] & F_YEAR) {
-          int y = t.year[k];
-          if (!seen[y + 32768]) { seen[y + 32768] = 1; years.push_back(y); }
-        }
-        if (t.depth[k] == 2 && region_type && t.aset[k] && t.asets[t.aset[k] - 1].type == region_type && t.name[k])
-          regions.push_back(t.vals.keys[t.name[k] - 1]);
-        if (!mv_found && t.depth[k] == 1 && mt != t.tags.map.end() && t.tag[k] == mt->second) {
-          mv_found = true;
-          if (t.text[k]) mv[0] = String(t.texts.keys[t.text[k] - 1], CE_UTF8);
-        }
-      }
-      std::sort(years.begin(), years.end());
-      std::sort(regions.begin(), regions.end());
-      regions.erase(std::unique(regions.begin(), regions.end()), regions.end());
-      CharacterVector rg(regions.size());
-      for (size_t i = 0; i < regions.size(); i++) rg[i] = String(regions[i], CE_UTF8);
-      out["years"] = IntegerVector(years.begin(), years.end());
-      out["regions"] = rg;
-      out["model_version"] = mv;
+      mv[0] = d.mv_has ? (SEXP) Rf_mkCharLenCE(d.mv_text.data(), (int) d.mv_text.size(), CE_UTF8) : NA_STRING;
+      return List::create(_["sha256"] = d.sha, _["bytes"] = (double) d.bytes, _["elements"] = (double) d.elements,
+                          _["document"] = String(d.doc_name, CE_UTF8), _["tag_counts"] = counts,
+                          _["kept_all"] = d.keep_all, _["years"] = IntegerVector(years.begin(), years.end()),
+                          _["regions"] = regions, _["model_version"] = mv);
     }
-    return out;
+    if (!d.first_done && mode != "hash") refuse("the first scan has not run");
+    if (mode == "group") {
+      size_t g = (size_t) a;
+      if (g >= s->groups.size()) refuse("no such group");
+      d.group_tag.assign(d.db.inf.elem.size(), 0);
+      d.group_keys.clear();
+      for (uint64_t k : s->groups[g]) {
+        d.group_keys[k] = 1;
+        d.group_tag[(size_t) (k >> 32)] = 1;
+      }
+      d.reserve_rows = s->group_rows[g];
+      d.run(M_GROUP);
+    } else if (mode == "lookup") {
+      d.lw_a = (int64_t) a;
+      d.lw_b = (int64_t) b;
+      d.run(M_LOOKUP);
+    } else if (mode == "hash") {
+      d.run(M_HASH);
+      return List::create(_["sha256"] = d.sha, _["bytes"] = (double) d.bytes, _["elements"] = (double) d.next_id);
+    } else {
+      refuse("unknown scan mode " + mode);
+    }
+    return List::create(_["rows"] = (double) d.tree->n);
   } catch (std::exception& e) {
     stop(e.what());
   }
 }
 
-// The next batch of node-file rows in (tag, region, id) order, or NULL.
+// Groups of (tag, region) keys in the node file's order (tag, then region in byte order with missing last), each of
+// at most `max_rows` rows unless one key alone is larger. Returns one row per group: first and last key, rows.
+// [[Rcpp::export(.basex_read_groups)]]
+DataFrame basex_read_groups(SEXP xp_, double max_rows) {
+  XPtr<Session> s(xp_);
+  try {
+    DocReader& d = s->reader;
+    if (!d.first_done) refuse("the first scan has not run");
+    std::vector<std::pair<uint64_t, int64_t>> keys(d.key_count.begin(), d.key_count.end());
+    auto rname_of = [&](uint64_t k) -> const std::string* {
+      uint32_t rc = (uint32_t) (k & 0xFFFFFFFFULL);
+      return rc ? &d.regions.keys[rc - 1] : nullptr;
+    };
+    std::sort(keys.begin(), keys.end(), [&](const std::pair<uint64_t, int64_t>& x, const std::pair<uint64_t, int64_t>& y) {
+      const std::string& tx = d.db.inf.elem[x.first >> 32];
+      const std::string& ty = d.db.inf.elem[y.first >> 32];
+      if (tx != ty) return tx < ty;
+      const std::string* rx = rname_of(x.first);
+      const std::string* ry = rname_of(y.first);
+      if (!rx || !ry) return rx != nullptr && ry == nullptr;   // missing region last
+      return *rx < *ry;
+    });
+    s->groups.clear();
+    std::vector<int64_t> rows;
+    std::vector<std::string> first, last;
+    // balanced groups: as few as max_rows allows, of about equal size
+    int64_t total = 0;
+    for (auto& k : keys) total += k.second;
+    int64_t ngroups = std::max<int64_t>(1, (int64_t) std::ceil((double) total / max_rows));
+    int64_t target = (total + ngroups - 1) / ngroups;
+    int64_t cur = 0;
+    for (auto& k : keys) {
+      if (s->groups.empty() || (cur > 0 && cur + k.second > target)) {
+        s->groups.emplace_back();
+        rows.push_back(0);
+        cur = 0;
+      }
+      s->groups.back().push_back(k.first);
+      cur += k.second;
+      rows.back() = cur;
+    }
+    s->group_rows = rows;
+    for (auto& g : s->groups) {
+      auto lab = [&](uint64_t k) {
+        const std::string* r = rname_of(k);
+        return d.db.inf.elem[k >> 32] + "/" + (r ? *r : std::string("-"));
+      };
+      first.push_back(lab(g.front()));
+      last.push_back(lab(g.back()));
+    }
+    return DataFrame::create(_["first"] = first, _["last"] = last, _["rows"] = NumericVector(rows.begin(), rows.end()),
+                             _["stringsAsFactors"] = false);
+  } catch (std::exception& e) {
+    stop(e.what());
+  }
+}
+
+// The next batch of node-file rows of the kept elements, in (tag, region, id) order, or NULL.
 // [[Rcpp::export(.basex_read_nodes)]]
 SEXP basex_read_nodes(SEXP xp_, double max_rows = 1048576) {
   XPtr<Session> s(xp_);
   try {
-    if (!s->reader.done || !s->reader.tree) refuse("the document has not been read into a tree");
-    if (!s->emit.t) s->emit.prepare(*s->reader.tree);
+    if (!s->reader.tree) refuse("no scan has kept rows");
+    if (!s->emit.ready) s->emit.prepare(s->reader);
     return s->emit.nodes((int64_t) max_rows);
   } catch (std::exception& e) {
     stop(e.what());
   }
 }
 
-// The next batch of lookup rows (elements with child elements) in id order, or NULL.
+// The next batch of lookup rows (kept elements with child elements) in id order, or NULL.
 // [[Rcpp::export(.basex_read_lookup)]]
 SEXP basex_read_lookup(SEXP xp_, double max_rows = 1048576) {
   XPtr<Session> s(xp_);
   try {
-    if (!s->reader.done || !s->reader.tree) refuse("the document has not been read into a tree");
-    if (!s->emit.t) s->emit.prepare(*s->reader.tree);
+    if (!s->reader.tree) refuse("no scan has kept rows");
+    if (!s->emit.ready) s->emit.prepare(s->reader);
     return s->emit.lookup((int64_t) max_rows);
   } catch (std::exception& e) {
     stop(e.what());
   }
 }
 
-// Close the files and free the tree now (instead of when R collects the object).
+// Close the files and free the kept rows now (instead of when R collects the object).
 // [[Rcpp::export(.basex_read_close)]]
 void basex_read_close(SEXP xp_) {
   XPtr<Session> s(xp_);

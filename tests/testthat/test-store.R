@@ -6,8 +6,7 @@ test_that("a v1 store opens, validates and lists its contents", {
   skip_if_not(dir.exists(store), "GPQ_TEST_STORE is not set to a store on this machine")
   db <- gpq_open(store)
   expect_s3_class(db, "gpq_db")
-  runs <- jsonlite::read_json(file.path(store, "collection.json"))$scenarios
-  expect_identical(gpq_scenarios(db)$name, vapply(runs, function(s) s$name, ""))
+  expect_identical(gpq_scenarios(db)$name, vapply(jsonlite::read_json(file.path(store, "collection.json"))$scenarios, function(s) s$name, ""))
   expect_true("USA" %in% gpq_regions(db))
   expect_identical(gpq_years(db)[1:6], c(1975L, 1990L, 2005L, 2010L, 2015L, 2021L))
   expect_error(gpq_open(dirname(store)), class = "gpq_error_not_a_database")

@@ -48,8 +48,12 @@ body { font: 12px "Segoe UI", Tahoma, Arial, sans-serif; color: #000; background
   linear-gradient(#44709d, #44709d) 0 3px / 100% 1px no-repeat,
   linear-gradient(#44709d, #44709d) 0 7px / 100% 1px no-repeat,
   linear-gradient(#44709d, #44709d) 5px 0 / 1px 100% no-repeat, #e6eef7; }
-.gpq-icon-calculated { border: 1px solid #8a5a9e; background: #efe3f5; position: relative; }
-.gpq-icon-calculated::after { content: "f"; position: absolute; left: 3px; top: -3px; font: italic bold 11px Georgia, serif; color: #6c3a83; }
+.gpq-icon-calculated, .gpq-icon-recipe { border: 1px solid #8a5a9e; background: #efe3f5; position: relative; }
+.gpq-icon-calculated::after, .gpq-icon-recipe::after { content: "f"; position: absolute; left: 3px; top: -3px; font: italic bold 11px Georgia, serif; color: #6c3a83; }
+#edit_xml { font: 12px Consolas, "Courier New", monospace; }
+.gpq-tabbody.gpq-multi { overflow: auto; display: block; }
+.gpq-tabbody.gpq-multi .gpq-grid { margin: 0 4px 6px; border: 1px solid #d0d0d0; }
+.gpq-sublabel { padding: 4px 6px 2px; font-weight: 600; white-space: pre-wrap; }
 
 /* button row: [Run Query] ... [Update Single Queries] [Create] [Remove] [Edit] */
 .gpq-buttons { display: flex; gap: 4px; padding-top: 4px; flex: 0 0 auto; }

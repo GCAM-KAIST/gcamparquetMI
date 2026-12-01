@@ -33,7 +33,7 @@ test_that("left-to-right sums are plain double additions", {
 
 test_that("gpq_recipes() lists the three gcamreport recipes with their provenance", {
   r <- gpq_recipes()
-  expect_identical(r$id, c("primary_energy_ccs", "land_allocation_crop_water", "co2_sector_nobio_exres"))
+  expect_identical(r$id[1:3], c("primary_energy_ccs", "land_allocation_crop_water", "co2_sector_nobio_exres"))
   expect_identical(r$provenance, paste0("recipe:", r$id, "@1"))
   expect_true(all(nchar(r$sha256) >= 64))
   expect_true(all(c("tolerance", "max_rel_diff", "title") %in% names(r)))
@@ -43,8 +43,9 @@ test_that("recipes are found by the hash of the exact query text, never by title
   skip_if_not_installed("gcamreport")
   skip_if_not_installed("digest")
   q <- gcamreport::queries_general_v9.1
-  ids <- vapply(gpq_recipes()$title, function(t) .recipes_find(q[[t]]$query)$id, "")
-  expect_identical(unname(ids), gpq_recipes()$id)
+  gr <- gpq_recipes()[1:3]                         # the gcamreport recipes
+  ids <- vapply(gr$title, function(t) .recipes_find(q[[t]]$query)$id, "")
+  expect_identical(unname(ids), gr$id)
   # whitespace is normalised as rgcam does it
   expect_identical(.recipes_find(gsub(" ", "  ", q[["land allocation by crop and water source"]]$query))$id,
                    "land_allocation_crop_water")
@@ -66,3 +67,11 @@ test_that("a calculated query without a recipe is refused in rgcam mode", {
   expect_error(.rgcam_run(db, changed, gpq_scenarios(db)$name[1], character()), class = "gpq_error_calculated_query")
 })
 
+test_that("every registered recipe text has its own hash", {
+  r <- gpq_recipes()
+  h <- unlist(strsplit(r$sha256, ",", fixed = TRUE))
+  expect_false(anyDuplicated(h) > 0)
+  expect_true(all(c("primary_energy_avg_fossil", "primary_energy_direct", "primary_energy_direct_usa",
+                    "floorspace_per_capita", "co2_assigned_sector_nobio_exres", "h2_mhdv_by_fuel",
+                    "delivered_gas_by_fuel", "ldv_energy_by_fuel") %in% r$id))
+})

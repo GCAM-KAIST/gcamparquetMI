@@ -1,7 +1,6 @@
 # Command-line entry for scripts and Claude Code:
 #   Rscript --no-init-file -e "gcamparquetMI::gpq_cli()" <command> [--flag value ...] [--request request.json]
 # stdout carries exactly one JSON object (the summary); progress goes to stderr; numbers go to files only.
-# Command, flag, exit-code and file names chosen 2026-12-01.
 
 .cli_exit <- c(ok = 0L, internal = 1L, usage = 2L, not_found = 3L, ambiguous = 4L, refused = 5L,
                calculated_no_recipe = 6L, mi_error = 7L, verify_failed = 8L)
@@ -241,7 +240,7 @@ gpq_cli <- function(args = commandArgs(TRUE), quit = !interactive()) {
       results[[k]] <- list(pos = r$position, title = r$title, kind = r$kind, folder = r$group); next
     }
     cat(sprintf("query %d/%d: %s\n", k, length(queries), r$title), file = stderr())
-    res <- .evaluate_query(db, .catalogue_resolve(r$position, cat), cat, f$scenario, f$region, "error", NULL,
+    res <- .evaluate_query(db, .catalogue_resolve(r$position, cat), cat, f$scenario, f$region, "recipe", NULL,
                            tidy = mode %in% c("tidy", "both"))
     stem <- sprintf("q%03d_%s", r$position, substr(.cli_hash(r$xml), 1L, 8L))
     files <- character()
@@ -256,9 +255,15 @@ gpq_cli <- function(args = commandArgs(TRUE), quit = !interactive()) {
       fc <- file.path(out, paste0(stem, "_tidy.csv")); arrow::write_csv_arrow(td, fc)
       files <- c(files, fp, fc)
       units <- unique(td$Units); rows <- nrow(td)
-    } else { units <- unique(unlist(lapply(res, function(b) b$table$units))); rows <- sum(vapply(res, function(b) length(b$table$node), 1L)) }
+    } else {
+      # a group block (gpq_mi_multi) counts the rows of its sub-tables, Total rows included
+      tabs <- unlist(lapply(res, function(b) if (inherits(b$table, "gpq_mi_multi")) b$table$tables else list(b$table)),
+                     recursive = FALSE)
+      units <- unique(unlist(lapply(tabs, `[[`, "units"))); rows <- sum(vapply(tabs, function(t) length(t$node), 1L))
+    }
     results[[k]] <- list(pos = r$position, title = r$title, folder = r$group, builder = r$builder, kind = r$kind,
                          comments = .evaluate_spec(r$xml)$comments, units = units, rows = rows, files = files,
+                         provenance = unique(unlist(lapply(res, `[[`, "provenance"))) %||% NA_character_,
                          regions = if (is.null(f$region)) "all" else f$region)
     st$results <- results                         # an error later still reports the files written so far
   }

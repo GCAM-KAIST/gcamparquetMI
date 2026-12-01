@@ -94,14 +94,23 @@
   }
 
   // ---- query tree (QueryTreeModel; ids are catalogue positions) ----------------------------------------------------
-  function renderTree(t) {
+  // m: {tree, select}; the selection is kept across a reload of the query file (ids from the server)
+  function renderTree(m) {
+    var t = m.tree || m, select = arr(m.select), top = $("gpq-tree").scrollTop;
     tree = t;
     var box = $("gpq-tree");
     box.innerHTML = "";
     var ul = el("ul", "gpq-tree-root");
     ul.appendChild(treeNode(t, true));
     box.appendChild(ul);
-    setTreeSel(["root"], "root");
+    if (select.length) {
+      setTreeSel(select, select[0]);
+      box.scrollTop = top;
+      var first = box.querySelector('.gpq-node[data-id="' + select[select.length - 1] + '"]');
+      if (first) first.scrollIntoView({ block: "nearest" });
+    } else {
+      setTreeSel(["root"], "root");
+    }
   }
   function treeNode(n, isRoot) {
     var li = el("li");
@@ -194,7 +203,7 @@
       tabs[k].head.classList.toggle("gpq-active", k === id);
       tabs[k].body.style.display = k === id ? "" : "none";
     });
-    if (tabs[id].grid) gridDraw(tabs[id].grid);
+    drawTab(id);
     send("gpq_tab_selected", { id: id, n: Date.now() });
   }
   function closeTab(id) {
@@ -202,6 +211,7 @@
     if (!t) return;
     t.head.remove();
     t.body.remove();
+    arr(t.grids).forEach(function (gid) { delete grids[gid]; });
     delete tabs[id];
     var i = tabOrder.indexOf(id);
     tabOrder.splice(i, 1);
@@ -224,16 +234,42 @@
   }
 
   // ---- grid (JTable over the engine's MI table; rows come from the server in blocks) -------------------------------
+  // grids by id: a tab's id for its one grid, "<tab>.<k>" for the sub-tables of a multi-table result
+  var grids = {}, lastGrid = null;
+  function tabOfGrid(gid) { return String(gid).split(".")[0]; }
+  function drawTab(id) { if (tabs[id]) arr(tabs[id].grids).forEach(function (gid) { if (grids[gid]) gridDraw(grids[gid]); }); }
   function tabGrid(m) {
     var t = tabs[m.id];
     if (!t) return;
     tabDone(t);
     t.body.innerHTML = "";
     if (m.summary) t.body.appendChild(el("div", "gpq-summary", m.summary));
+    var g = makeGrid(t.body, m, null);
+    t.grids = [g.id];
+    if (active === m.id) gridDraw(g);
+  }
+  // ModelInterface's multi-table result: its title line, then each sub-table's label line and grid
+  function tabGrids(m) {
+    var t = tabs[m.id];
+    if (!t) return;
+    tabDone(t);
+    t.body.innerHTML = "";
+    t.body.classList.add("gpq-multi");
+    t.body.appendChild(el("div", "gpq-summary", m.head));
+    t.grids = [];
+    arr(m.grids).forEach(function (s) {
+      t.body.appendChild(el("div", "gpq-sublabel", s.label));
+      var g = makeGrid(t.body, s, Math.min(Math.max(s.n, 1), 12) * ROW + 20);
+      t.grids.push(g.id);
+    });
+    if (active === m.id) drawTab(m.id);
+  }
+  function makeGrid(parent, m, height) {
     var g = {
       id: m.id, header: arr(m.header), dbl: arr(m.double), width: arr(m.width), n: m.n, ver: m.ver,
       blocks: {}, pending: {}, sort: [], rows: [], cols: [], anchor: null, dragging: false
     };
+    grids[g.id] = g;
     g.total = g.width.reduce(function (a, b) { return a + b; }, 0);
     var box = el("div", "gpq-grid");
     box.tabIndex = 0;
@@ -252,9 +288,10 @@
     canvas.style.height = Math.max(1, g.n) * ROW + "px";
     box.appendChild(head);
     box.appendChild(canvas);
-    t.body.appendChild(box);
+    if (height) { box.style.flex = "0 0 auto"; box.style.height = height + "px"; }
+    parent.appendChild(box);
     g.box = box; g.headEl = head; g.canvas = canvas;
-    t.grid = g;
+    box.addEventListener("focus", function () { lastGrid = g.id; });
     box.addEventListener("scroll", function () { gridDraw(g); });
     box.addEventListener("mousedown", function (e) { gridMouse(g, e, "down"); });
     box.addEventListener("mousemove", function (e) { if (g.dragging) gridMouse(g, e, "move"); });
@@ -265,7 +302,7 @@
         g.rows = g.n ? [[0, g.n - 1]] : []; g.cols = [[0, g.header.length - 1]]; gridDraw(g); e.preventDefault();
       }
     });
-    if (active === m.id) gridDraw(g);
+    return g;
   }
   function cellAt(g, e) {
     var r = g.canvas.getBoundingClientRect();
@@ -345,17 +382,16 @@
     g.canvas.appendChild(frag);
   }
   function gridRows(m) {
-    var t = tabs[m.id];
-    if (!t || !t.grid || m.ver !== t.grid.ver) return;
+    var g = grids[m.id];
+    if (!g || m.ver !== g.ver) return;
     var b = Math.floor((m.from - 1) / BLOCK);
-    t.grid.blocks[b] = arr(m.cells).map(arr);
-    delete t.grid.pending[b];
-    if (active === m.id) gridDraw(t.grid);
+    g.blocks[b] = arr(m.cells).map(arr);
+    delete g.pending[b];
+    if (active === tabOfGrid(m.id)) gridDraw(g);
   }
   function gridSorted(m) {
-    var t = tabs[m.id];
-    if (!t || !t.grid) return;
-    var g = t.grid;
+    var g = grids[m.id];
+    if (!g) return;
     g.ver = m.ver; g.blocks = {}; g.pending = {}; g.sort = arr(m.sort).map(arr);
     var cells = g.headEl.children;
     for (var j = 0; j < cells.length; j++) { cells[j].classList.remove("gpq-asc", "gpq-desc"); cells[j].removeAttribute("data-rank"); }
@@ -369,10 +405,11 @@
   }
 
   // ---- clipboard (Ctrl+C, Edit > Copy) and the tab drag text -------------------------------------------------------
+  // `id`: a grid id, or a tab id (Edit > Copy: the grid last focused in that tab, else its first grid)
   function copySelection(id) {
-    var t = tabs[id];
-    if (!t || !t.grid) return;
-    var g = t.grid;
+    if (tabs[id]) id = (lastGrid && tabOfGrid(lastGrid) === id && grids[lastGrid]) ? lastGrid : arr(tabs[id].grids)[0];
+    var g = grids[id];
+    if (!g) return;
     if (!g.rows.length || !g.cols.length) return;
     var plus1 = function (rs) { return rs.map(function (p) { return [p[0] + 1, p[1] + 1]; }); };
     send("gpq_copy", { id: id, rows: plus1(g.rows), cols: plus1(g.cols), n: Date.now() });
@@ -409,7 +446,7 @@
           document.removeEventListener("mouseup", up);
           var px = vertical ? prev.getBoundingClientRect().width : prev.getBoundingClientRect().height;
           send("gpq_split", { name: s.getAttribute("data-split"), px: px, n: Date.now() });
-          if (active && tabs[active].grid) gridDraw(tabs[active].grid);
+          if (active) drawTab(active);
         }
         document.addEventListener("mousemove", move);
         document.addEventListener("mouseup", up);
@@ -430,10 +467,17 @@
     $("gpq-scn").addEventListener("change", function () { reportList(this, "gpq_scn"); });
     $("gpq-reg").addEventListener("change", function () { reportList(this, "gpq_reg"); });
     $("gpq-run").addEventListener("click", function () { send("gpq_run", Date.now()); });
+    $("gpq-edit").addEventListener("click", function () { send("gpq_edit", Date.now()); });
+    // Ctrl+V in the query tree: query XML from the clipboard
+    $("gpq-tree").addEventListener("paste", function (e) {
+      var text = (e.clipboardData || window.clipboardData).getData("text");
+      if (text) send("gpq_paste", { text: text, n: Date.now() });
+      e.preventDefault();
+    });
     $("gpq-tree").addEventListener("keydown", function (e) {
       if ((e.ctrlKey || e.metaKey) && (e.key === "a" || e.key === "A")) { setTreeSel(visibleNodes(), treeAnchor); e.preventDefault(); }
     });
-    window.addEventListener("resize", function () { if (active && tabs[active].grid) gridDraw(tabs[active].grid); });
+    window.addEventListener("resize", function () { if (active) drawTab(active); });
     // the batch scenario dialog: Ok only with a selection (DbViewer.batchQuery)
     document.addEventListener("change", function (e) {
       if (e.target && e.target.id === "gpq-bscn") $("gpq-bok").disabled = e.target.selectedOptions.length === 0;
@@ -459,11 +503,15 @@
     });
     Shiny.addCustomMessageHandler("gpq_lists", function (m) { fillList("gpq-scn", "gpq_scn", m.scn); fillList("gpq-reg", "gpq_reg", m.reg); });
     Shiny.addCustomMessageHandler("gpq_tree", renderTree);
-    Shiny.addCustomMessageHandler("gpq_run_enabled", function (m) { $("gpq-run").disabled = !m.on; });
+    Shiny.addCustomMessageHandler("gpq_run_enabled", function (m) { $("gpq-run").disabled = !m.on; $("gpq-edit").disabled = !m.edit; });
+    Shiny.addCustomMessageHandler("gpq_save_enabled", function (m) {
+      ["gpq-msave", "gpq-msaveas"].forEach(function (id) { $(id).classList.toggle("gpq-disabled", !m.on); });
+    });
     Shiny.addCustomMessageHandler("gpq_title", function (m) { document.title = m.text; });
     Shiny.addCustomMessageHandler("gpq_tab_add", addTab);
     Shiny.addCustomMessageHandler("gpq_tab_error", tabError);
     Shiny.addCustomMessageHandler("gpq_tab_grid", tabGrid);
+    Shiny.addCustomMessageHandler("gpq_tab_grids", tabGrids);
     Shiny.addCustomMessageHandler("gpq_rows", gridRows);
     Shiny.addCustomMessageHandler("gpq_sorted", gridSorted);
     Shiny.addCustomMessageHandler("gpq_clip", function (m) { writeClipboard(m.text); });

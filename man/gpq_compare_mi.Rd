@@ -17,7 +17,8 @@ gpq_compare_mi(x, file, properties = NULL, encoding = "MS949")
 }
 \value{
 A data frame with one row per block: \code{block}, \code{title}, \code{status} (\code{"identical"}; \code{"identical (JDK 8 digits)"}, where the only differences are number texts of the same double; \code{"differs"}; \code{"not run"};
-\code{"not found in MI CSV"}), \code{lines}, \code{differing_lines}, \code{first_difference}.
+\code{"not found in MI CSV"}), \code{lines}, \code{differing_lines}, \code{first_difference}, \code{provenance} (\code{"recipe:<id>@<version>"}
+for a block computed by a recipe, else \code{NA}).
 }
 \description{
 Compares block by block, in order: the block's lines must be byte-identical; numeric cells that differ are

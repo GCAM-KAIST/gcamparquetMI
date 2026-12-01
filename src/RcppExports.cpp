@@ -33,27 +33,41 @@ BEGIN_RCPP
 END_RCPP
 }
 // basex_read_open
-SEXP basex_read_open(std::string folder, double doc_pre, bool tree, double cap);
-RcppExport SEXP _gcamparquetMI_basex_read_open(SEXP folderSEXP, SEXP doc_preSEXP, SEXP treeSEXP, SEXP capSEXP) {
+SEXP basex_read_open(std::string folder, double doc_pre, double cap);
+RcppExport SEXP _gcamparquetMI_basex_read_open(SEXP folderSEXP, SEXP doc_preSEXP, SEXP capSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< std::string >::type folder(folderSEXP);
     Rcpp::traits::input_parameter< double >::type doc_pre(doc_preSEXP);
-    Rcpp::traits::input_parameter< bool >::type tree(treeSEXP);
     Rcpp::traits::input_parameter< double >::type cap(capSEXP);
-    rcpp_result_gen = Rcpp::wrap(basex_read_open(folder, doc_pre, tree, cap));
+    rcpp_result_gen = Rcpp::wrap(basex_read_open(folder, doc_pre, cap));
     return rcpp_result_gen;
 END_RCPP
 }
-// basex_read_run
-List basex_read_run(SEXP xp_);
-RcppExport SEXP _gcamparquetMI_basex_read_run(SEXP xp_SEXP) {
+// basex_read_scan
+List basex_read_scan(SEXP xp_, std::string mode, double a, double b);
+RcppExport SEXP _gcamparquetMI_basex_read_scan(SEXP xp_SEXP, SEXP modeSEXP, SEXP aSEXP, SEXP bSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< SEXP >::type xp_(xp_SEXP);
-    rcpp_result_gen = Rcpp::wrap(basex_read_run(xp_));
+    Rcpp::traits::input_parameter< std::string >::type mode(modeSEXP);
+    Rcpp::traits::input_parameter< double >::type a(aSEXP);
+    Rcpp::traits::input_parameter< double >::type b(bSEXP);
+    rcpp_result_gen = Rcpp::wrap(basex_read_scan(xp_, mode, a, b));
+    return rcpp_result_gen;
+END_RCPP
+}
+// basex_read_groups
+DataFrame basex_read_groups(SEXP xp_, double max_rows);
+RcppExport SEXP _gcamparquetMI_basex_read_groups(SEXP xp_SEXP, SEXP max_rowsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type xp_(xp_SEXP);
+    Rcpp::traits::input_parameter< double >::type max_rows(max_rowsSEXP);
+    rcpp_result_gen = Rcpp::wrap(basex_read_groups(xp_, max_rows));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -136,13 +150,15 @@ BEGIN_RCPP
 END_RCPP
 }
 // basex_write_tree_new
-SEXP basex_write_tree_new(double rows);
-RcppExport SEXP _gcamparquetMI_basex_write_tree_new(SEXP rowsSEXP) {
+SEXP basex_write_tree_new(double rows, double offset, bool ends);
+RcppExport SEXP _gcamparquetMI_basex_write_tree_new(SEXP rowsSEXP, SEXP offsetSEXP, SEXP endsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< double >::type rows(rowsSEXP);
-    rcpp_result_gen = Rcpp::wrap(basex_write_tree_new(rows));
+    Rcpp::traits::input_parameter< double >::type offset(offsetSEXP);
+    Rcpp::traits::input_parameter< bool >::type ends(endsSEXP);
+    rcpp_result_gen = Rcpp::wrap(basex_write_tree_new(rows, offset, ends));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -157,14 +173,35 @@ BEGIN_RCPP
     return R_NilValue;
 END_RCPP
 }
-// basex_write_tree_hash
-List basex_write_tree_hash(SEXP xp_);
-RcppExport SEXP _gcamparquetMI_basex_write_tree_hash(SEXP xp_SEXP) {
+// basex_write_hash_new
+SEXP basex_write_hash_new();
+RcppExport SEXP _gcamparquetMI_basex_write_hash_new() {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type xp_(xp_SEXP);
-    rcpp_result_gen = Rcpp::wrap(basex_write_tree_hash(xp_));
+    rcpp_result_gen = Rcpp::wrap(basex_write_hash_new());
+    return rcpp_result_gen;
+END_RCPP
+}
+// basex_write_hash_add
+void basex_write_hash_add(SEXP hx, SEXP tree);
+RcppExport SEXP _gcamparquetMI_basex_write_hash_add(SEXP hxSEXP, SEXP treeSEXP) {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type hx(hxSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type tree(treeSEXP);
+    basex_write_hash_add(hx, tree);
+    return R_NilValue;
+END_RCPP
+}
+// basex_write_hash_finish
+List basex_write_hash_finish(SEXP hx);
+RcppExport SEXP _gcamparquetMI_basex_write_hash_finish(SEXP hxSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type hx(hxSEXP);
+    rcpp_result_gen = Rcpp::wrap(basex_write_hash_finish(hx));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -179,16 +216,61 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// basex_write_doc
-List basex_write_doc(SEXP writer, SEXP tree, std::string name);
-RcppExport SEXP _gcamparquetMI_basex_write_doc(SEXP writerSEXP, SEXP treeSEXP, SEXP nameSEXP) {
+// basex_write_counts_new
+SEXP basex_write_counts_new(double n);
+RcppExport SEXP _gcamparquetMI_basex_write_counts_new(SEXP nSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< double >::type n(nSEXP);
+    rcpp_result_gen = Rcpp::wrap(basex_write_counts_new(n));
+    return rcpp_result_gen;
+END_RCPP
+}
+// basex_write_counts_add
+void basex_write_counts_add(SEXP cx, IntegerVector id, IntegerVector records);
+RcppExport SEXP _gcamparquetMI_basex_write_counts_add(SEXP cxSEXP, SEXP idSEXP, SEXP recordsSEXP) {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type cx(cxSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type id(idSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type records(recordsSEXP);
+    basex_write_counts_add(cx, id, records);
+    return R_NilValue;
+END_RCPP
+}
+// basex_write_doc_begin
+double basex_write_doc_begin(SEXP writer, SEXP cx, std::string name);
+RcppExport SEXP _gcamparquetMI_basex_write_doc_begin(SEXP writerSEXP, SEXP cxSEXP, SEXP nameSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< SEXP >::type writer(writerSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type tree(treeSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type cx(cxSEXP);
     Rcpp::traits::input_parameter< std::string >::type name(nameSEXP);
-    rcpp_result_gen = Rcpp::wrap(basex_write_doc(writer, tree, name));
+    rcpp_result_gen = Rcpp::wrap(basex_write_doc_begin(writer, cx, name));
+    return rcpp_result_gen;
+END_RCPP
+}
+// basex_write_doc_add
+void basex_write_doc_add(SEXP writer, SEXP tree);
+RcppExport SEXP _gcamparquetMI_basex_write_doc_add(SEXP writerSEXP, SEXP treeSEXP) {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type writer(writerSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type tree(treeSEXP);
+    basex_write_doc_add(writer, tree);
+    return R_NilValue;
+END_RCPP
+}
+// basex_write_doc_end
+List basex_write_doc_end(SEXP writer);
+RcppExport SEXP _gcamparquetMI_basex_write_doc_end(SEXP writerSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< SEXP >::type writer(writerSEXP);
+    rcpp_result_gen = Rcpp::wrap(basex_write_doc_end(writer));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -205,13 +287,13 @@ BEGIN_RCPP
 END_RCPP
 }
 // basex_write_free
-void basex_write_free(SEXP xp_, bool writer);
-RcppExport SEXP _gcamparquetMI_basex_write_free(SEXP xp_SEXP, SEXP writerSEXP) {
+void basex_write_free(SEXP xp_, std::string what);
+RcppExport SEXP _gcamparquetMI_basex_write_free(SEXP xp_SEXP, SEXP whatSEXP) {
 BEGIN_RCPP
     Rcpp::RNGScope rcpp_rngScope_gen;
     Rcpp::traits::input_parameter< SEXP >::type xp_(xp_SEXP);
-    Rcpp::traits::input_parameter< bool >::type writer(writerSEXP);
-    basex_write_free(xp_, writer);
+    Rcpp::traits::input_parameter< std::string >::type what(whatSEXP);
+    basex_write_free(xp_, what);
     return R_NilValue;
 END_RCPP
 }
@@ -219,8 +301,9 @@ END_RCPP
 static const R_CallMethodDef CallEntries[] = {
     {"_gcamparquetMI_basex_read_info", (DL_FUNC) &_gcamparquetMI_basex_read_info, 1},
     {"_gcamparquetMI_basex_read_docs", (DL_FUNC) &_gcamparquetMI_basex_read_docs, 1},
-    {"_gcamparquetMI_basex_read_open", (DL_FUNC) &_gcamparquetMI_basex_read_open, 4},
-    {"_gcamparquetMI_basex_read_run", (DL_FUNC) &_gcamparquetMI_basex_read_run, 1},
+    {"_gcamparquetMI_basex_read_open", (DL_FUNC) &_gcamparquetMI_basex_read_open, 3},
+    {"_gcamparquetMI_basex_read_scan", (DL_FUNC) &_gcamparquetMI_basex_read_scan, 4},
+    {"_gcamparquetMI_basex_read_groups", (DL_FUNC) &_gcamparquetMI_basex_read_groups, 2},
     {"_gcamparquetMI_basex_read_nodes", (DL_FUNC) &_gcamparquetMI_basex_read_nodes, 2},
     {"_gcamparquetMI_basex_read_lookup", (DL_FUNC) &_gcamparquetMI_basex_read_lookup, 2},
     {"_gcamparquetMI_basex_read_close", (DL_FUNC) &_gcamparquetMI_basex_read_close, 1},
@@ -228,11 +311,17 @@ static const R_CallMethodDef CallEntries[] = {
     {"_gcamparquetMI_basex_read_pyfloat", (DL_FUNC) &_gcamparquetMI_basex_read_pyfloat, 1},
     {"_gcamparquetMI_basex_read_sha256", (DL_FUNC) &_gcamparquetMI_basex_read_sha256, 1},
     {"_gcamparquetMI_basex_read_sha256_file", (DL_FUNC) &_gcamparquetMI_basex_read_sha256_file, 1},
-    {"_gcamparquetMI_basex_write_tree_new", (DL_FUNC) &_gcamparquetMI_basex_write_tree_new, 1},
+    {"_gcamparquetMI_basex_write_tree_new", (DL_FUNC) &_gcamparquetMI_basex_write_tree_new, 3},
     {"_gcamparquetMI_basex_write_tree_add", (DL_FUNC) &_gcamparquetMI_basex_write_tree_add, 2},
-    {"_gcamparquetMI_basex_write_tree_hash", (DL_FUNC) &_gcamparquetMI_basex_write_tree_hash, 1},
+    {"_gcamparquetMI_basex_write_hash_new", (DL_FUNC) &_gcamparquetMI_basex_write_hash_new, 0},
+    {"_gcamparquetMI_basex_write_hash_add", (DL_FUNC) &_gcamparquetMI_basex_write_hash_add, 2},
+    {"_gcamparquetMI_basex_write_hash_finish", (DL_FUNC) &_gcamparquetMI_basex_write_hash_finish, 1},
     {"_gcamparquetMI_basex_write_open", (DL_FUNC) &_gcamparquetMI_basex_write_open, 1},
-    {"_gcamparquetMI_basex_write_doc", (DL_FUNC) &_gcamparquetMI_basex_write_doc, 3},
+    {"_gcamparquetMI_basex_write_counts_new", (DL_FUNC) &_gcamparquetMI_basex_write_counts_new, 1},
+    {"_gcamparquetMI_basex_write_counts_add", (DL_FUNC) &_gcamparquetMI_basex_write_counts_add, 3},
+    {"_gcamparquetMI_basex_write_doc_begin", (DL_FUNC) &_gcamparquetMI_basex_write_doc_begin, 3},
+    {"_gcamparquetMI_basex_write_doc_add", (DL_FUNC) &_gcamparquetMI_basex_write_doc_add, 2},
+    {"_gcamparquetMI_basex_write_doc_end", (DL_FUNC) &_gcamparquetMI_basex_write_doc_end, 1},
     {"_gcamparquetMI_basex_write_close", (DL_FUNC) &_gcamparquetMI_basex_write_close, 2},
     {"_gcamparquetMI_basex_write_free", (DL_FUNC) &_gcamparquetMI_basex_write_free, 2},
     {NULL, NULL, 0}

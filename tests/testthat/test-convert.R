@@ -389,3 +389,45 @@ test_that("the command line converts and exports only when asked; dry runs write
   expect_identical(cli("convert", "--db", store)$exit, 3L)                 # a store is not a BaseX database
   expect_identical(cli("convert", "--db", bx, "--out", file.path(store, "s"))$exit, 5L)        # never inside a store
 })
+
+test_that("documents read in several bounded passes give byte-identical BaseX files and stores", {
+  skip_on_cran()
+  dir <- tempfile("gpq_conv_")
+  dir.create(dir)
+  docs <- list(.convert_spec_doc("Fix_1"), .convert_spec_doc("Fix 2/b", "2026-2-12T11:00:00+09:00"))
+  store <- .convert_spec_store(dir, docs)
+  src <- file.path(dir, "src", "database_fix")
+  dir.create(dirname(src))
+  suppressMessages(gpq_to_basex(store, src))
+  # one source database, so that every store records the same BaseX time and every export reuses it
+  run <- function(tag) {
+    dir.create(file.path(dir, tag))
+    db <- suppressMessages(gpq_convert(src, store_dir = file.path(dir, tag)))
+    bx <- file.path(dir, tag, "bx", "database_fix")
+    dir.create(dirname(bx))
+    suppressMessages(gpq_to_basex(db, bx))
+    files <- c(db$scenarios$data_file, db$scenarios$lookup_file, list.files(bx, full.names = TRUE))
+    stats::setNames(vapply(files, .basex_read_sha256_file, ""), sub(".*/(database_fix|bx)", "", files))
+  }
+  one <- run("one")
+  old <- .gpq_env$convert_rows_per_pass
+  for (per in c(7, 40)) {   # 7: many groups and windows; 40: keeping all is tried and given up (42 rows)
+    .gpq_env$convert_rows_per_pass <- per
+    many <- run(paste0("per", per))
+    .gpq_env$convert_rows_per_pass <- old
+    expect_identical(many, one)
+  }
+})
+
+test_that("intermediate row groups are whole multiples of the final row group size, except the last", {
+  f <- tempfile(fileext = ".parquet")
+  sch <- arrow::schema(x = arrow::int32())
+  w <- .convert_aligned(.convert_writer(f, sch), 4L)
+  for (n in c(3L, 6L, 1L, 9L, 2L)) w$write(arrow::arrow_table(x = seq_len(n))$cast(sch))
+  w$close()
+  rd <- arrow::ParquetFileReader$create(f, mmap = FALSE)
+  sizes <- vapply(seq_len(rd$num_row_groups) - 1L, function(g) rd$ReadRowGroup(g)$num_rows, 0)
+  expect_identical(sum(sizes), 21)
+  expect_true(all(sizes[-length(sizes)] %% 4 == 0))
+  expect_identical(as.vector(rd$ReadTable()$x), c(1:3, 1:6, 1L, 1:9, 1:2))
+})

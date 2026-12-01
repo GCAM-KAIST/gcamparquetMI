@@ -31,7 +31,7 @@ test_that("StringTokenizer drops empty tokens", {
   expect_identical(.table_tokens(c("a~b~~c", "~x~"), "~"), list(c("a", "b", "c"), "x"))
 })
 
-# ---- review fixes (2026-12-01) ----
+# ---- non-numeric values and edge cases ----
 
 lab_tbl <- function(path, nval, yval, value, text = NA_character_, unit = "EJ", elem = FALSE) {
   data.table::data.table(id = seq_along(value), tag = "x", unit = unit, value = value, text = text,

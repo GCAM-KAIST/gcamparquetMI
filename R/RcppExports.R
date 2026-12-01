@@ -9,12 +9,16 @@
     .Call(`_gcamparquetMI_basex_read_docs`, folder)
 }
 
-.basex_read_open <- function(folder, doc_pre, tree = TRUE, cap = 16e6) {
-    .Call(`_gcamparquetMI_basex_read_open`, folder, doc_pre, tree, cap)
+.basex_read_open <- function(folder, doc_pre, cap = 16e6) {
+    .Call(`_gcamparquetMI_basex_read_open`, folder, doc_pre, cap)
 }
 
-.basex_read_run <- function(xp_) {
-    .Call(`_gcamparquetMI_basex_read_run`, xp_)
+.basex_read_scan <- function(xp_, mode, a = 0, b = 0) {
+    .Call(`_gcamparquetMI_basex_read_scan`, xp_, mode, a, b)
+}
+
+.basex_read_groups <- function(xp_, max_rows) {
+    .Call(`_gcamparquetMI_basex_read_groups`, xp_, max_rows)
 }
 
 .basex_read_nodes <- function(xp_, max_rows = 1048576) {
@@ -45,31 +49,55 @@
     .Call(`_gcamparquetMI_basex_read_sha256_file`, path)
 }
 
-.basex_write_tree_new <- function(rows) {
-    .Call(`_gcamparquetMI_basex_write_tree_new`, rows)
+.basex_write_tree_new <- function(rows, offset = 0, ends = FALSE) {
+    .Call(`_gcamparquetMI_basex_write_tree_new`, rows, offset, ends)
 }
 
 .basex_write_tree_add <- function(xp_, df) {
     invisible(.Call(`_gcamparquetMI_basex_write_tree_add`, xp_, df))
 }
 
-.basex_write_tree_hash <- function(xp_) {
-    .Call(`_gcamparquetMI_basex_write_tree_hash`, xp_)
+.basex_write_hash_new <- function() {
+    .Call(`_gcamparquetMI_basex_write_hash_new`)
+}
+
+.basex_write_hash_add <- function(hx, tree) {
+    invisible(.Call(`_gcamparquetMI_basex_write_hash_add`, hx, tree))
+}
+
+.basex_write_hash_finish <- function(hx) {
+    .Call(`_gcamparquetMI_basex_write_hash_finish`, hx)
 }
 
 .basex_write_open <- function(folder) {
     .Call(`_gcamparquetMI_basex_write_open`, folder)
 }
 
-.basex_write_doc <- function(writer, tree, name) {
-    .Call(`_gcamparquetMI_basex_write_doc`, writer, tree, name)
+.basex_write_counts_new <- function(n) {
+    .Call(`_gcamparquetMI_basex_write_counts_new`, n)
+}
+
+.basex_write_counts_add <- function(cx, id, records) {
+    invisible(.Call(`_gcamparquetMI_basex_write_counts_add`, cx, id, records))
+}
+
+.basex_write_doc_begin <- function(writer, cx, name) {
+    .Call(`_gcamparquetMI_basex_write_doc_begin`, writer, cx, name)
+}
+
+.basex_write_doc_add <- function(writer, tree) {
+    invisible(.Call(`_gcamparquetMI_basex_write_doc_add`, writer, tree))
+}
+
+.basex_write_doc_end <- function(writer) {
+    .Call(`_gcamparquetMI_basex_write_doc_end`, writer)
 }
 
 .basex_write_close <- function(writer, meta) {
     .Call(`_gcamparquetMI_basex_write_close`, writer, meta)
 }
 
-.basex_write_free <- function(xp_, writer = FALSE) {
-    invisible(.Call(`_gcamparquetMI_basex_write_free`, xp_, writer))
+.basex_write_free <- function(xp_, what) {
+    invisible(.Call(`_gcamparquetMI_basex_write_free`, xp_, what))
 }
 

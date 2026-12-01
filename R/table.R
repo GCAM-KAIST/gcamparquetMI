@@ -148,7 +148,10 @@
 
 # Accumulate labelled results (all documents, result order) into one ModelInterface table block.
 # `lab`: columns path, nval, yval, unit, text, value, tag. Returns list(table = ..., groups = ...) or an error.
-.table_block <- function(lab, spec, title, properties = NULL) {
+# `parse_numbers = FALSE` keeps values whose text Java cannot parse ("INF", "-INF") instead of raising MI's
+# NumberFormatException (tidy output of recipes). `keep_rows`: also return the kept rows in arrival order (`rows`),
+# which the multi-table layout needs for its Total rows.
+.table_block <- function(lab, spec, title, properties = NULL, parse_numbers = TRUE, keep_rows = FALSE) {
   props <- .table_properties(properties)
   if (!nrow(lab)) .evaluate_mi_error("java.lang.Exception: The query returned no results.")
   nl_key <- spec$axis1[["key"]]
@@ -170,7 +173,7 @@
   if (any(has_txt)) bad_txt[has_txt] <- !.table_java_double_ok(txt[has_txt])
   nonfinite <- !has_txt & (is.nan(lab$value) | is.infinite(lab$value))   # NA (no text node) is not a number
   if (any(nonfinite)) txt[nonfinite] <- .table_number_text(lab$value[nonfinite], style = "python")
-  bad_num <- !err_cat & !skip & (elem | bad_txt | nonfinite)
+  bad_num <- !err_cat & !skip & (elem | (parse_numbers & (bad_txt | nonfinite)))
   first_err <- which(err_cat | bad_num)[1]
   if (!is.na(first_err)) {
     if (err_cat[first_err]) {
@@ -198,7 +201,83 @@
   sums <- d[, list(path = path[1L], year = year[1L], node = node[1L]), keyby = g]
   sums[, value := .table_ordered_sum(d$g, d$value)]
   sums[units, unit := i.unit, on = list(path, node)]
+  if (keep_rows) return(list(groups = sums, props = props, rows = d))
   list(groups = sums, props = props)
+}
+
+# ModelInterface's multi-table layout for group="true" queries (MultiTableModel.buildTable and recAddTables,
+# MultiTableModel.java:296-384, 530-632; NewDataTableModel.java:214-240). `acc`: .table_block(..., keep_rows = TRUE).
+# One sub-table per value-bearing path: the first path level in order of first arrival (LinkedHashMap), deeper
+# levels in key order, a path skipped where its parent's values come first (as in .table_wide). Columns are shared:
+# the default and result years (minus 1975) and Units. A sub-table's rows are the values it holds (plus appended
+# rewrite values), in string order, then Total: the left-to-right sum of every value of the sub-table per year, in
+# arrival order, with the unit of the row of the last value. Each sub-table is a gpq_mi_table with no label columns
+# and its label line ("  scenario: <name>,date=<date>,   region: <region>").
+.table_multi <- function(acc, spec, title) {
+  g <- acc$groups; d <- acc$rows; props <- acc$props
+  years <- .table_sort(c(props$years, g$year))
+  if (props$remove1975) years <- setdiff(years, "1975")
+  cols <- .table_sort(c(years, "Units"))
+  append_vals <- character()
+  if (isTRUE(spec$append_rewrite) && !is.null(spec$rewrite)) {
+    k <- match(spec$axis1[["key"]], spec$rewrite$levels)
+    if (!is.na(k)) append_vals <- unname(spec$rewrite$maps[[k]])
+  }
+  append_vals <- append_vals[append_vals != ""]
+  nodes <- .table_sort(c(g$node, append_vals))
+  # Total per (path, year) in arrival order; its unit: the row unit of the last value of the path
+  d[, tg := .GRP, by = list(path, year)]
+  tot <- d[, list(path = path[1L], year = year[1L]), keyby = tg]
+  tot[, value := .table_ordered_sum(d$tg, d$value)]
+  last <- d[, list(node = node[.N]), by = path]
+  last[g, unit := i.unit, on = list(path, node)]
+  # sub-table order (recAddTables): leaf keys "year;node", "Units;node" and the Total keys
+  lk <- rbind(g[, list(path, k = paste0(year, ";", node))], g[, list(path, k = paste0("Units;", node))],
+              tot[, list(path, k = paste0(year, ";Total"))], last[, list(path, k = "Units;Total")])
+  minleaf <- lk[, list(k = .table_sort(k)[1L]), by = path]
+  paths <- minleaf$path
+  keys <- lapply(strsplit(paths, .label_sep, fixed = TRUE), function(z) z[-1L])
+  len <- lengths(keys)
+  skipped <- rep(FALSE, length(paths))
+  if (length(len) && max(len) > 1L) {
+    for (m in seq_len(max(len) - 1L)) {
+      cand <- which(len > m)
+      pre <- vapply(keys[cand], function(z) paste0(.label_sep, paste(z[seq_len(m)], collapse = .label_sep)), "")
+      hit <- match(pre, paths)
+      chk <- which(!is.na(hit))
+      if (length(chk)) {
+        nxt <- vapply(keys[cand[chk]], `[`, "", m + 1L)
+        skipped[cand[chk][.table_lt(minleaf$k[hit[chk]], nxt)]] <- TRUE
+      }
+    }
+  }
+  em <- which(!skipped)
+  top <- vapply(keys, function(z) if (length(z)) z[1L] else "", "")
+  top_rank <- match(top, unique(vapply(strsplit(d$path, .label_sep, fixed = TRUE),
+                                       function(z) if (length(z) > 1L) z[2L] else "", "")))
+  rest <- paste0(vapply(keys, function(z) paste(z[-1L], collapse = .label_sep), ""), .label_sep, minleaf$k)
+  em <- em[order(top_rank[em], rest[em], method = "radix")]
+  tables <- lapply(em, function(p) {
+    pth <- paths[p]
+    gp <- g[path == pth]
+    rn <- nodes[nodes %in% c(gp$node, append_vals)]
+    vals <- matrix(0, length(rn) + 1L, length(years), dimnames = list(NULL, years))
+    ci <- match(gp$year, years); ri <- match(gp$node, rn)
+    ok <- !is.na(ci)
+    vals[cbind(ri[ok], ci[ok])] <- gp$value[ok]
+    tp <- tot[path == pth]
+    ct <- match(tp$year, years)
+    vals[cbind(rep(length(rn) + 1L, sum(!is.na(ct))), ct[!is.na(ct)])] <- tp$value[!is.na(ct)]
+    label <- substring(gsub("@", ": ", gsub("/", ",   ", paste0("/", paste(keys[[p]], collapse = "/")), fixed = TRUE),
+                            fixed = TRUE), 3L)
+    structure(list(title = title, header = c(spec$axis1_name, cols), labels = matrix(character(), length(rn) + 1L, 0L),
+                   node = c(rn, "Total"), values = vals,
+                   units = c(gp$unit[match(rn, gp$node)], last$unit[match(pth, last$path)]),
+                   cols = cols, axis1_name = spec$axis1_name, label = label),
+              class = "gpq_mi_table")
+  })
+  structure(list(title = title, comments = spec$comments %||% NA_character_, tables = tables, cols = cols,
+                 axis1_name = spec$axis1_name), class = "gpq_mi_multi")
 }
 
 # MI properties used by the table: defaultYearList and remove1975 (BaseTableModel.java:75-93, 714-744).

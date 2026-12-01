@@ -699,8 +699,10 @@
   res <- tryCatch({
     if (!isTRUE(spec$valid)) .evaluate_mi_error("java.lang.Exception: Could not find a valid query to run.")
     # group="true": MI builds a MultiTableModel instead (one table per result path, a "(N Tables)" title line;
-    # BatchWindow.java:193), which is not reproduced
-    if (isTRUE(spec$group)) stop("group=\"true\" queries (ModelInterface's multi-table layout) are not supported")
+    # BatchWindow.java:193); the engine builds it for recipe results only (.recipes_block, .table_multi)
+    if (isTRUE(spec$group)) {
+      stop("group=\"true\" queries (ModelInterface's multi-table layout) are supported only for calculated queries with a recipe")
+    }
     # MI's NodeFilterDecoratorQueryBinding form (an xPath ending in text()[...] or node()[...]) is not reproduced
     if (grepl("^[^\n\r]*(?:text|node)\\(\\)\\[[^\n\r]*\\]$", spec$xpath, perl = TRUE)) {
       stop("an xPath ending in text()[...] or node()[...] (MI's node-level filter form) is not supported")
@@ -823,9 +825,15 @@
     }
     if (kind == "calculated") {
       if (on_calculated == "skip") next
-      .gpq_abort("gpq_error_calculated_query",
-                 sprintf("The query '%s' is a calculated query: not run by the engine, and no recipe is registered.",
-                         spec$title), query = spec$title)
+      if (on_calculated == "error") {
+        .gpq_abort("gpq_error_calculated_query",
+                   sprintf("The query '%s' is a calculated query: not run by the engine.", spec$title), query = spec$title)
+      }
+      recipe <- .recipes_for(if (is.na(r)) attr(r, "xml") else cat$xml[r], spec)
+      for (rs in region_sets) {
+        blocks[[length(blocks) + 1L]] <- .recipes_block(db, docs, spec, rs, recipe, properties, pos, tidy = tidy)
+      }
+      next
     }
     for (rs in region_sets) {
       blocks[[length(blocks) + 1L]] <- .evaluate_block(db, docs, spec, rs, spec$title, properties, pos, tidy = tidy)
@@ -849,8 +857,9 @@
 #' @param catalog A catalogue from [gpq_catalog()] or the path of a query file.
 #' @param bind For several queries: one long table instead of a named list (tidy output).
 #' @param on_calculated What to do with a calculated query: `"recipe"`, `"error"` or `"skip"`. Recipes
-#'   ([gpq_recipes()]) run in rgcam output; in tidy and ModelInterface output `"recipe"` behaves as `"error"` in
-#'   this release.
+#'   ([gpq_recipes()]) run in every output; a calculated query without a recipe for its exact text is an error with
+#'   `"recipe"`. Tidy output of a recipe keeps values that ModelInterface cannot parse (such as `-Inf`), where its
+#'   block is an error line.
 #' @param workers Number of worker processes (only 1 in this release).
 #' @param properties ModelInterface properties for the year columns: a `model_interface.properties` file or
 #'   `list(years =, remove1975 =)`. `NULL` uses ModelInterface's built-in defaults.

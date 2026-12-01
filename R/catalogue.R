@@ -188,7 +188,7 @@ gpq_catalog <- function(file = NULL) {
   paste(out[seq_len(o)], collapse = "")
 }
 
-# NATIVE / CALCULATED, with the reasons (the research classifier, qe-semantics/scripts/inventory.py).
+# NATIVE / CALCULATED, with the reasons.
 .catalogue_classify <- function(xp) {
   raw <- xp
   x <- .catalogue_strip_xq_comments(xp)
@@ -208,6 +208,55 @@ gpq_catalog <- function(file = NULL) {
 .catalogue_file_hash <- function(file) {
   if (requireNamespace("digest", quietly = TRUE)) return(digest::digest(file = file, algo = "sha256"))
   unname(tools::md5sum(file))
+}
+
+#' Check whether queries can run
+#'
+#' Says, before running, whether each query runs natively (the engine evaluates its XPath on the store), runs with a
+#' recipe (a calculated query that has an R version, [gpq_recipes()]), is calculated without a recipe, or lies
+#' outside what the engine reproduces, and which constructs stop it.
+#'
+#' @param query As in [gpq_query()]: a title, a catalogue position, query XML (a string starting with `<`), rows of
+#'   [gpq_find()], or a vector of these.
+#' @param catalog A catalogue from [gpq_catalog()] or the path of a query file; `NULL` uses the one read last (not
+#'   needed when every query is XML).
+#' @return A data.table with one row per query: `title`, `kind` (`"native"`, `"recipe"`, `"calculated"` or
+#'   `"unsupported"`), `recipe` (the recipe's provenance, e.g. `"recipe:primary_energy_ccs@1"`, else `NA`) and
+#'   `reasons` (what stops the query, separated by `"; "`; empty when it runs).
+#' @export
+gpq_check_query <- function(query, catalog = NULL) {
+  xml_only <- is.character(query) && all(grepl("^\\s*<", query))
+  if (xml_only) return(rbindlist(lapply(query, .catalogue_check_xml)))
+  cat <- if (is.null(catalog)) gpq_catalog() else if (is.character(catalog)) gpq_catalog(catalog) else catalog
+  rows <- .catalogue_resolve(query, cat)
+  rbindlist(lapply(rows, function(r) .catalogue_check_xml(if (is.na(r)) attr(r, "xml") else cat$xml[r])))
+}
+
+# The check of one query's XML (gpq_check_query): native, recipe, calculated or unsupported, with the reasons.
+.catalogue_check_xml <- function(xml) {
+  spec <- tryCatch(.evaluate_spec(xml), error = function(e) NULL)
+  if (is.null(spec)) {
+    return(data.table(title = NA_character_, kind = "unsupported", recipe = NA_character_, reasons = "not a query in XML"))
+  }
+  out <- function(kind, recipe = NA_character_, reasons = character()) {
+    data.table(title = spec$title, kind = kind, recipe = recipe, reasons = paste(reasons, collapse = "; "))
+  }
+  if (!isTRUE(spec$valid)) return(out("unsupported", reasons = "no axis1 or axis2 (Could not find a valid query to run)"))
+  cl <- .catalogue_classify(spec$xpath)
+  if (cl$kind == "calculated") {
+    r <- tryCatch(.recipes_find(xml), error = function(e) NULL)
+    if (!is.null(r)) return(out("recipe", .recipes_provenance(r)))
+    return(out("calculated", reasons = cl$reasons))
+  }
+  if (isTRUE(spec$group)) return(out("unsupported", reasons = "group=\"true\" (ModelInterface's multi-table layout)"))
+  if (grepl("^[^\n\r]*(?:text|node)\\(\\)\\[[^\n\r]*\\]$", spec$xpath, perl = TRUE)) {
+    return(out("unsupported", reasons = "an xPath ending in text()[...] or node()[...] (ModelInterface's node-level filter)"))
+  }
+  for (b in .evaluate_java_split(spec$xpath, "\\s*\\|\\s*")) {
+    e <- tryCatch({ .xpath_parse(.catalogue_strip_xq_comments(b)); NULL }, error = function(e) conditionMessage(e))
+    if (!is.null(e)) return(out("unsupported", reasons = e))
+  }
+  out("native")
 }
 
 #' Find queries in a catalogue

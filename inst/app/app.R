@@ -20,7 +20,9 @@ menubar <- div(id = "gpq-menubar",
           menu_item("Open Recent Files"),
           menu_item("Compare with MI CSV", "compare"),
           div(class = "gpq-sep"),
-          menu_item("Save"), menu_item("Save As"), menu_item("Manage DB", "managedb"),
+          div(id = "gpq-msave", class = "gpq-item gpq-disabled", `data-cmd` = "save", "Save"),
+          div(id = "gpq-msaveas", class = "gpq-item gpq-disabled", `data-cmd` = "saveas", "Save As"),
+          menu_item("Manage DB", "managedb"),
           div(class = "gpq-sep"),
           menu_item("Quit", "quit"))),
   div(class = "gpq-menu", span(class = "gpq-mlabel", "Edit"),
@@ -50,7 +52,7 @@ ui <- bootstrapPage(
                       tags$button(class = "gpq-btn", disabled = NA, "Update Single Queries"),
                       tags$button(class = "gpq-btn", disabled = NA, "Create"),
                       tags$button(class = "gpq-btn", disabled = NA, "Remove"),
-                      tags$button(class = "gpq-btn", disabled = NA, "Edit"))))),
+                      tags$button(id = "gpq-edit", class = "gpq-btn", disabled = NA, "Edit"))))),
       div(class = "gpq-hsplit", `data-split` = "tableCreatorSplit"),
       div(id = "gpq-results", div(id = "gpq-tabstrip"), div(id = "gpq-tabbodies"))),
   div(id = "gpq-tip")
@@ -65,6 +67,7 @@ server <- function(input, output, session) {
   st <- new.env(parent = emptyenv())
   st$db <- NULL; st$cat <- NULL; st$tree <- NULL; st$tabs <- list(); st$k <- 0L; st$active <- NULL
   st$scn <- character(); st$reg <- character(); st$sel <- character(); st$flow <- list()
+  st$view <- NULL; st$pasted <- list(); st$stamp <- NULL; st$editing <- NULL
   cores <- suppressWarnings(as.integer(settings$coresToUse %||% "2"))
   pool <- G(".gui_pool_new")(if (is.na(cores) || cores < 1L) 2L else cores, args$pkg_path %||% "")
   session$onSessionEnded(function() {
@@ -106,14 +109,40 @@ server <- function(input, output, session) {
     if (is.null(st$cat)) find_catalog()
     invisible(TRUE)
   }
-  load_catalog <- function(file) {
+  # The tree as shown: the query file's tree plus the "Pasted queries" group; `select` the ids to select.
+  send_tree <- function(select = NULL) {
+    st$view <- G(".gui_tree_with_pasted")(st$tree, st$pasted)
+    send("gpq_tree", list(tree = st$view, select = as.list(select %||% character())))
+    send("gpq_save_enabled", list(on = length(st$pasted) > 0L))
+  }
+  file_stamp <- function(f) { i <- file.info(f); paste(i$size, as.numeric(i$mtime)) }
+  load_catalog <- function(file, keep = FALSE) {
     cat <- tryCatch(G("gpq_catalog")(file), error = function(e) NULL)
     if (is.null(cat)) return(FALSE)
+    old <- st$view
     st$cat <- cat
+    st$stamp <- file_stamp(attr(cat, "file"))
     st$tree <- G(".gui_tree")(cat)
-    send("gpq_tree", st$tree)
+    new <- G(".gui_tree_with_pasted")(st$tree, st$pasted)
+    send_tree(if (keep && !is.null(old)) G(".gui_keep_selection")(old, new, st$sel))
     save_setting("queryFile", attr(cat, "file"))
     TRUE
+  }
+  # The query file is read again when it changes on disk, keeping the selection (and the pasted queries).
+  observe({
+    invalidateLater(2000)
+    f <- if (!is.null(st$cat)) attr(st$cat, "file")
+    if (!is.null(f) && file.exists(f) && !identical(file_stamp(f), st$stamp)) load_catalog(f, keep = TRUE)
+  })
+  # A tree node's query: its XML, title, catalogue position (NA when pasted) and tooltip.
+  node_query <- function(id) {
+    if (startsWith(id, "p")) {
+      p <- st$pasted[[as.integer(sub("^p", "", id))]]
+      return(list(xml = p$xml, title = p$title, position = NA_integer_, tooltip = G(".gui_tree_nodes")(st$view)[[id]]$tooltip))
+    }
+    pos <- as.integer(sub("^q", "", id))
+    list(xml = st$cat$xml[pos], title = st$cat$title[pos], position = pos,
+         tooltip = G(".gui_tree_nodes")(st$view)[[id]]$tooltip)
   }
   find_catalog <- function() {
     cand <- c(settings$queryFile, if (!is.null(st$db)) file.path(dirname(st$db$path), "queries", "Main_queries.xml"))
@@ -138,7 +167,7 @@ server <- function(input, output, session) {
                           caption = caption, multi = FALSE)
     if (length(p) && !is.na(p[1])) updateTextInput(session, paste0("p_", id), value = gsub("\\\\", "/", p[1]))
   }
-  for (id in c("db", "qfile", "bq", "bout", "imp", "exs", "exo")) local({
+  for (id in c("db", "qfile", "bq", "bout", "imp", "exs", "exo", "saveas")) local({
     id <- id
     observeEvent(input[[paste0("c_", id)]], {
       choose_into(id, if (id %in% c("db", "imp", "exs", "exo")) "dir" else "file", "Select")
@@ -205,8 +234,87 @@ server <- function(input, output, session) {
   observeEvent(input$gpq_reg, st$reg <- as.character(unlist(input$gpq_reg)), ignoreNULL = FALSE)
   observeEvent(input$gpq_tree_sel, {
     st$sel <- as.character(unlist(input$gpq_tree_sel))
-    send("gpq_run_enabled", list(on = !is.null(st$tree) && G(".gui_can_run")(st$sel, st$tree)))
+    queries <- st$sel[grepl("^[qp][0-9]+$", st$sel)]
+    send("gpq_run_enabled", list(on = !is.null(st$view) && G(".gui_can_run")(st$sel, st$view),
+                                 edit = length(queries) == 1L && length(st$sel) == 1L))
   }, ignoreNULL = FALSE)
+
+  # ---- custom queries: Ctrl+V in the tree, Edit Query, File > Save and Save As -----------------------------------
+  observeEvent(input$gpq_paste, {
+    items <- G(".gui_paste_queries")(input$gpq_paste$text)
+    if (!length(items) || is.null(st$tree)) return()
+    n0 <- length(st$pasted)
+    st$pasted <- c(st$pasted, items)
+    send_tree(paste0("p", n0 + seq_along(items)))
+  })
+  observeEvent(input$gpq_edit, {
+    if (length(st$sel) != 1L || !grepl("^[qp][0-9]+$", st$sel)) return()
+    q <- node_query(st$sel)
+    st$editing <- st$sel
+    showModal(modalDialog(title = "Edit Query", size = "l",
+      textAreaInput("edit_xml", NULL, q$xml, width = "100%", rows = 16, resize = "vertical"),
+      div(id = "gpq-edit-check", class = "gpq-label", uiOutput("edit_check")),
+      footer = tagList(actionButton("edit_run", "Run", class = "btn-sm btn-primary"),
+                       actionButton("edit_save", "Save", class = "btn-sm"), modalButton("Cancel"))))
+  })
+  edit_xml <- debounce(reactive(input$edit_xml), 400)
+  output$edit_check <- renderUI({
+    x <- edit_xml()
+    if (is.null(x)) return(NULL)
+    G(".gui_check_line")(G("gpq_check_query")(x))
+  })
+  run_xml <- function(xml, title, position, tooltip, focus = TRUE) {
+    msg <- G(".gui_run_check")(st$scn, st$reg, "x")
+    if (is.null(st$db)) msg <- "Please select Scenarios to run the query against"
+    if (!is.null(msg)) return(message_dialog("Run Query Error", msg))
+    id <- new_tab(title, tooltip, focus)
+    G(".gui_pool_submit")(pool, id, ".gui_run_query",
+                          list(store = st$db$path, docs = as.integer(st$scn), xml = xml,
+                               regions = st$reg, position = position, properties = properties()))
+  }
+  observeEvent(input$edit_run, {
+    x <- input$edit_xml
+    ck <- G("gpq_check_query")(x)
+    if (ck$kind %in% c("calculated") || is.na(ck$title)) return(message_dialog("Run Query Error", G(".gui_check_line")(ck)))
+    removeModal()
+    run_xml(x, ck$title, NA_integer_, NULL)
+  })
+  observeEvent(input$edit_save, {
+    items <- G(".gui_paste_queries")(input$edit_xml)
+    if (length(items) != 1L) return(message_dialog("Edit Query", G(".gui_check_line")(G("gpq_check_query")(input$edit_xml))))
+    k <- if (startsWith(st$editing, "p")) as.integer(sub("^p", "", st$editing)) else length(st$pasted) + 1L
+    st$pasted[[k]] <- items[[1]]
+    removeModal()
+    send_tree(paste0("p", k))
+  })
+  observeEvent(input$gpq_menu, {
+    cmd <- input$gpq_menu$cmd
+    if (!cmd %in% c("save", "saveas") || !length(st$pasted)) return()
+    if (cmd == "save") {
+      f <- attr(st$cat, "file")
+      showModal(modalDialog(title = "Save",
+        tags$p(sprintf("Add %d pasted queries to %s? The current file goes to the Recycle Bin first.", length(st$pasted), f)),
+        footer = tagList(actionButton("save_ok", "Save", class = "btn-sm btn-primary"), modalButton("Cancel"))))
+    } else {
+      path_dialog("saveas", "Save As", file.path(dirname(attr(st$cat, "file")), ""), "save")
+    }
+  })
+  observeEvent(input$save_ok, {
+    f <- attr(st$cat, "file")
+    res <- tryCatch(G(".gui_save_query_file")(f, vapply(st$pasted, `[[`, "", "xml")), error = function(e) e)
+    removeModal()
+    if (inherits(res, "error")) return(message_dialog("Save", conditionMessage(res)))
+    st$pasted <- list()
+    load_catalog(f, keep = TRUE)
+  })
+  observeEvent(input$ok_saveas, {
+    p <- input$p_saveas
+    if (!nzchar(p) || dir.exists(p)) return()
+    if (!grepl("[.]xml$", p, ignore.case = TRUE)) p <- paste0(p, ".xml")
+    if (file.exists(p)) return(message_dialog("Save As", paste0(p, " exists; choose a new file name.")))
+    writeLines(G(".gui_new_query_file")(vapply(st$pasted, `[[`, "", "xml")), p, useBytes = TRUE)
+    removeModal()
+  })
 
   # ---- Run Query -------------------------------------------------------------------------------------------------
   new_tab <- function(title, tooltip, focus) {
@@ -218,20 +326,15 @@ server <- function(input, output, session) {
   }
   observeEvent(input$gpq_run, {
     if (is.null(st$db)) return(message_dialog("Run Query Error", "Please select Scenarios to run the query against"))
-    qs <- st$sel[startsWith(st$sel, "q")]
+    qs <- st$sel[grepl("^[qp][0-9]+$", st$sel)]
     msg <- G(".gui_run_check")(st$scn, st$reg, qs)
     if (!is.null(msg)) return(message_dialog("Run Query Error", msg))
-    if (!G(".gui_can_run")(st$sel, st$tree)) return()
-    nodes <- G(".gui_tree_nodes")(st$tree)
-    props <- properties()
+    if (!G(".gui_can_run")(st$sel, st$view)) return()
     first <- TRUE
     for (q in qs) {
-      pos <- as.integer(sub("^q", "", q))
-      id <- new_tab(st$cat$title[pos], nodes[[q]]$tooltip, first)
+      nq <- node_query(q)
+      run_xml(nq$xml, nq$title, nq$position, nq$tooltip, first)
       first <- FALSE
-      G(".gui_pool_submit")(pool, id, ".gui_run_query",
-                            list(store = st$db$path, docs = as.integer(st$scn), xml = st$cat$xml[pos],
-                                 regions = st$reg, position = pos, properties = props))
     }
   })
 
@@ -254,19 +357,46 @@ server <- function(input, output, session) {
     } else {
       b <- d$result
       if (!is.null(b$error)) return(send("gpq_tab_error", list(id = d$id, text = paste0(b$title, " had error: ", b$error))))
+      if (inherits(b$table, "gpq_mi_multi")) {
+        # ModelInterface's multi-table result: the title line, then one grid per sub-table under its label line
+        gs <- lapply(G(".gui_grid_sources")(b$table), function(g) { g$ver <- 0L; g })
+        st$tabs[[d$id]]$grids <- gs
+        st$tabs[[d$id]]$multi <- b
+        send("gpq_tab_grids", list(id = d$id, head = G(".gui_multi_head")(b$table),
+          grids = lapply(seq_along(gs), function(k) list(id = paste0(d$id, ".", k), label = b$table$tables[[k]]$label,
+                                                          header = gs[[k]]$header, double = gs[[k]]$double,
+                                                          width = gs[[k]]$width, n = gs[[k]]$n, ver = 0L))))
+        if (identical(st$active, d$id)) send_drag(d$id)
+        return()
+      }
       g <- G(".gui_grid_source")(b$table)
       summary <- NULL
     }
+    g$ver <- 0L
     st$tabs[[d$id]]$grid <- g
     send("gpq_tab_grid", list(id = d$id, header = g$header, double = g$double, width = g$width, n = g$n,
                               summary = summary, ver = 0L))
     if (identical(st$active, d$id)) send_drag(d$id)
   }
   send_drag <- function(id) {
-    g <- st$tabs[[id]]$grid
+    tab <- st$tabs[[id]]
+    if (!is.null(tab$multi)) {
+      return(send("gpq_drag", list(id = id, text = G(".gui_drag_text_multi")(tab$multi$title, tab$multi$table, tab$grids))))
+    }
+    g <- tab$grid
     if (is.null(g)) return()
     if (as.numeric(g$n) * length(g$header) > 2e6) return(send("gpq_drag", list(id = id, text = NULL)))
     send("gpq_drag", list(id = id, text = G(".gui_drag_text")(g)))
+  }
+  # Grid ids: the tab id for a single grid, "<tab>.<k>" for the k-th sub-table of a multi-table result.
+  grid_ref <- function(gid) { p <- strsplit(gid, ".", fixed = TRUE)[[1]]; list(tab = p[1], k = if (length(p) > 1L) as.integer(p[2]) else NA_integer_) }
+  get_grid <- function(gid) {
+    r <- grid_ref(gid); t <- st$tabs[[r$tab]]
+    if (is.null(t)) NULL else if (is.na(r$k)) t$grid else t$grids[[r$k]]
+  }
+  set_grid <- function(gid, g) {
+    r <- grid_ref(gid)
+    if (is.na(r$k)) st$tabs[[r$tab]]$grid <- g else st$tabs[[r$tab]]$grids[[r$k]] <- g
   }
 
   # ---- tabs and grid ---------------------------------------------------------------------------------------------
@@ -281,26 +411,26 @@ server <- function(input, output, session) {
   })
   observeEvent(input$gpq_rows, {
     r <- input$gpq_rows
-    g <- st$tabs[[r$id]]$grid
+    g <- get_grid(r$id)
     if (is.null(g)) return()
     cells <- G(".gui_grid_cells")(g, as.integer(r$from), as.integer(r$to))
-    send("gpq_rows", list(id = r$id, ver = st$tabs[[r$id]]$ver, from = r$from,
+    send("gpq_rows", list(id = r$id, ver = g$ver, from = r$from,
                           cells = unname(lapply(seq_len(nrow(cells)), function(i) cells[i, ]))))
   })
   observeEvent(input$gpq_sort, {
     r <- input$gpq_sort
-    g <- st$tabs[[r$id]]$grid
+    g <- get_grid(r$id)
     if (is.null(g)) return()
     g$sort <- G(".gui_sort_click")(g$sort, as.integer(r$col), isTRUE(r$shift), isTRUE(r$ctrl))
     g$order <- G(".gui_sort_order")(g, g$sort)
-    st$tabs[[r$id]]$grid <- g
-    st$tabs[[r$id]]$ver <- st$tabs[[r$id]]$ver + 1L
-    send("gpq_sorted", list(id = r$id, ver = st$tabs[[r$id]]$ver, sort = unname(lapply(g$sort, as.list))))
-    send_drag(r$id)
+    g$ver <- g$ver + 1L
+    set_grid(r$id, g)
+    send("gpq_sorted", list(id = r$id, ver = g$ver, sort = unname(lapply(g$sort, as.list))))
+    send_drag(grid_ref(r$id)$tab)
   })
   observeEvent(input$gpq_copy, {
     r <- input$gpq_copy
-    g <- st$tabs[[r$id]]$grid
+    g <- get_grid(r$id)
     if (is.null(g)) return()
     span <- function(x) unlist(lapply(x, function(p) seq.int(p[[1]], p[[2]])))
     res <- G(".gui_copy_text")(g, span(r$rows), span(r$cols))
@@ -552,8 +682,9 @@ server <- function(input, output, session) {
   send("gpq_splits", settings[c("scenarioRegionSplit", "queriesSplit", "tableCreatorSplit")])
   if (!is.null(args$catalog)) {
     st$cat <- args$catalog
+    st$stamp <- file_stamp(attr(st$cat, "file"))
     st$tree <- G(".gui_tree")(st$cat)
-    send("gpq_tree", st$tree)
+    send_tree()
   }
   if (!is.null(args$db)) open_db(args$db) else if (!is.null(st$cat)) NULL else send("gpq_title", list(text = app_title))
 }

@@ -44,8 +44,7 @@ test_that("the preflight runs in the child, writes only .here and reports the st
   res <- gpq_gcamreport(store, out, "v9.1", dry_run = TRUE)
   expect_identical(sort(list.files(out, all.files = TRUE, no.. = TRUE)), ".here")
   p <- res$preflight
-  runs <- jsonlite::read_json(file.path(store, "collection.json"))$scenarios
-  expect_identical(p$scenarios, vapply(runs, function(s) s$name, ""))
+  expect_identical(p$scenarios, vapply(jsonlite::read_json(file.path(store, "collection.json"))$scenarios, function(s) s$name, ""))
   expect_length(p$store_regions, 32L)
   expect_identical(p$final_year, 2100)
   expect_identical(basename(p$project_file), paste0(basename(store), "_gcamreport.dat"))

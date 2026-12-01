@@ -590,6 +590,9 @@ class Tree {
   std::vector<ASet> asets;
   std::unordered_map<ASet, uint32_t, ASetKey, ASetEq> aset_map;
   int64_t filled = 0;
+  int64_t offset = 0;             // id of row 0 (a window of a document)
+  bool want_end = false;
+  std::vector<int32_t> endid;     // end_id per row when want_end, -1 for a leaf
 
   Tree() {}
   explicit Tree(int64_t rows) : n(rows) {

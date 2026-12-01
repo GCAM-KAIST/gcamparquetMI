@@ -269,25 +269,48 @@ gpq_convert <- function(basex_dir, store_dir = NULL, scenarios = NULL) {
   }
   prog("reading the BaseX document", "read", 0)
   x <- tryCatch(.basex_read_open(src, doc$pre), error = refused)
-  fin <- tryCatch(.basex_read_run(x), error = refused)
+  # a document small enough to keep whole is read once; a larger one again in bounded passes (see basex_read.cpp)
+  per_pass <- .convert_rows_per_pass()
+  fin <- tryCatch(.basex_read_scan(x, "first", if (doc$size / 3.5 <= per_pass) per_pass else 0), error = refused)
   t_read <- proc.time()[["elapsed"]] - t0
   prog(sprintf("%.0f elements read in %.1f s", fin$elements, t_read), "write", 0.15)
-  written <- 0
-  for (part in c("lookup", "nodes")) {
-    w <- .convert_writer(if (part == "lookup") lookup_tmp else sorted_tmp,
-                         if (part == "lookup") lookup_schema else node_schema, level = 1L)
-    repeat {
-      b <- if (part == "lookup") .basex_read_lookup(x) else .basex_read_nodes(x)
+  emit <- function(part, w, schema, share) {
+    repeat {   # batches of 2^19 rows (whole multiples of both files' row groups); each batch's R and arrow memory
+               # is collected before the next, so that batches do not pile up
+      b <- if (part == "lookup") .basex_read_lookup(x, 524288) else .basex_read_nodes(x, 524288)
       if (is.null(b)) break
-      w$write(arrow::arrow_table(b)$cast(if (part == "lookup") lookup_schema else node_schema))
+      w$write(arrow::arrow_table(b)$cast(schema))
       if (part == "nodes") {
-        written <- written + nrow(b)
-        prog(sprintf("rows %.0f of %.0f sorted", written, fin$elements), "write", 0.2 + 0.35 * written / fin$elements)
+        written <<- written + nrow(b)
+        prog(sprintf("rows %.0f of %.0f sorted", written, fin$elements), "write", share(written / fin$elements))
       }
       rm(b)
+      gc(verbose = FALSE, full = FALSE)
     }
-    w$close()
   }
+  written <- 0
+  lw <- .convert_aligned(.convert_writer(lookup_tmp, lookup_schema, level = 1L), 16384L)
+  nw <- .convert_aligned(.convert_writer(sorted_tmp, node_schema, level = 1L), 65536L)
+  if (isTRUE(fin$kept_all)) {
+    emit("lookup", lw, lookup_schema)
+    emit("nodes", nw, node_schema, function(f) 0.2 + 0.35 * f)
+  } else {
+    for (a in seq(0, fin$elements - 1, by = per_pass)) {
+      prog(sprintf("reading elements %.0f to %.0f again for the lookup file", a, min(a + per_pass, fin$elements)),
+           "write", 0.15)
+      tryCatch(.basex_read_scan(x, "lookup", a, min(a + per_pass, fin$elements)), error = refused)
+      emit("lookup", lw, lookup_schema)
+    }
+    groups <- .basex_read_groups(x, 0.85 * per_pass)
+    for (g in seq_len(nrow(groups))) {
+      prog(sprintf("reading the document again for rows %s to %s", groups$first[g], groups$last[g]), "write",
+           0.2 + 0.35 * written / fin$elements)
+      tryCatch(.basex_read_scan(x, "group", g - 1L), error = refused)
+      emit("nodes", nw, node_schema, function(f) 0.2 + 0.35 * f)
+    }
+  }
+  lw$close()
+  nw$close()
   .basex_read_close(x)
   gc(verbose = FALSE)
   model_version <- if (is.na(fin$model_version)) "" else trimws(fin$model_version)
@@ -372,11 +395,31 @@ gpq_convert <- function(basex_dir, store_dir = NULL, scenarios = NULL) {
        close = function() { w$Close(); sink$close() })
 }
 
+# Writes row groups whose sizes are whole multiples of `unit` (the final file's row group size), carrying the rest
+# into the next write; only the last row group may be shorter. duckdb's ordered copy starts a new row group at every
+# intermediate row group that ends elsewhere, so the final files' row groups depend on this.
+.convert_aligned <- function(w, unit) {
+  pending <- NULL
+  list(write = function(tb) {
+    pending <<- if (is.null(pending)) tb else arrow::concat_tables(pending, tb)
+    n <- pending$num_rows
+    k <- (n %/% unit) * unit
+    if (k > 0) {
+      w$write(pending$Slice(0, k))
+      pending <<- if (k < n) pending$Slice(k) else NULL
+    }
+  }, close = function() {
+    if (!is.null(pending)) w$write(pending)
+    pending <<- NULL
+    w$close()
+  })
+}
+
 .convert_sql_string <- function(x) paste0("'", gsub("'", "''", x, fixed = TRUE), "'")
 
 # The final file: duckdb copies the sorted intermediate file in order, with compact integer encoding (Parquet
 # version 2 pages), zstd level 6, fixed row groups and the footer metadata.
-.convert_copy <- function(in_file, out_file, columns, rows_per_group, meta, work) {
+.convert_copy <- function(in_file, out_file, columns, rows_per_group, meta, work, level = 6L) {
   drv <- duckdb::duckdb()
   con <- DBI::dbConnect(drv)
   on.exit({ DBI::dbDisconnect(con); duckdb::duckdb_shutdown(drv) }, add = TRUE)
@@ -391,9 +434,9 @@ gpq_convert <- function(basex_dir, store_dir = NULL, scenarios = NULL) {
   sel <- ifelse(columns %in% .convert_small_ints, sprintf("CAST(\"%s\" AS SMALLINT) AS \"%s\"", columns, columns),
                 paste0("\"", columns, "\""))
   sql <- sprintf(paste("COPY (SELECT %s FROM read_parquet(%s)) TO %s (FORMAT parquet, COMPRESSION zstd,",
-                       "COMPRESSION_LEVEL 6, ROW_GROUP_SIZE %d, PARQUET_VERSION V2, KV_METADATA {%s})"),
+                       "COMPRESSION_LEVEL %d, ROW_GROUP_SIZE %d, PARQUET_VERSION V2, KV_METADATA {%s})"),
                  paste(sel, collapse = ", "), .convert_sql_string(in_file),
-                 .convert_sql_string(out_file), as.integer(rows_per_group), kv)
+                 .convert_sql_string(out_file), as.integer(level), as.integer(rows_per_group), kv)
   DBI::dbExecute(con, sql)
   invisible(TRUE)
 }
@@ -403,23 +446,38 @@ gpq_convert <- function(basex_dir, store_dir = NULL, scenarios = NULL) {
 .convert_tree_columns <- c("id", "depth", "tag", "name", "type", "unit", "year", "vintage", "other_attrs",
                            "attr_order", "value", "text")
 
-# Load a node file into the C++ id-ordered arrays, row group by row group. String columns are dictionary-encoded by
-# arrow (in C++) before they reach R, so no R string is made per row; reading them directly as dictionaries is not
-# used, because arrow 21 cannot do that for DELTA_LENGTH_BYTE_ARRAY pages, which duckdb writes for some columns.
-.convert_load <- function(file, progress = NULL) {
+# Rows of a scenario document held in memory at once by the converter (about 46 bytes each when reading BaseX, 30
+# when reading a node file), so that a conversion stays near 2.5 GB whatever the document's size. A document within
+# this many rows is read once; the groups of a larger one hold 85% of it at most, because a group pass also keeps the
+# whole document's contexts.
+.convert_rows_per_pass <- function() .gpq_env$convert_rows_per_pass %||% 35e6
+
+# Load the ids from .. to - 1 of a node file into the C++ id-ordered arrays, row group by row group (`ends` also keeps
+# end_id). String columns are dictionary-encoded by arrow (in C++) before they reach R, so no R string is made per
+# row; reading them directly as dictionaries is not used, because arrow 21 cannot do that for DELTA_LENGTH_BYTE_ARRAY
+# pages, which duckdb writes for some columns.
+.convert_load <- function(file, progress = NULL, from = 0, to = NULL, ends = FALSE) {
   fh <- arrow::ReadableFile$create(file)   # closed explicitly: reader objects can outlive this call
   on.exit(fh$close(), add = TRUE)
   rd <- arrow::ParquetFileReader$create(fh)
   nms <- names(rd$GetSchema())
-  idx <- match(.convert_tree_columns, nms) - 1L
+  cols <- c(.convert_tree_columns, if (ends) "end_id")
+  idx <- match(cols, nms) - 1L
   if (anyNA(idx)) .gpq_abort("gpq_error_store_invalid", sprintf("%s lacks v1 node columns.", file), path = file)
   str_cols <- c("tag", "name", "type", "unit", "other_attrs", "attr_order", "text")
-  tr <- .basex_write_tree_new(rd$num_rows)
+  n <- rd$num_rows
+  if (is.null(to)) to <- n
+  whole <- from == 0 && to >= n
+  tr <- .basex_write_tree_new(to - from, from, ends)
   ng <- rd$num_row_groups
   every <- max(1L, ng %/% 10L)
   for (g in seq_len(ng) - 1L) {
     if (!is.null(progress) && g %% every == 0L) progress(g / ng)
     tb <- rd$ReadRowGroup(g, idx)
+    if (!whole) {
+      tb <- tb$Filter((tb$id >= from) & (tb$id < to))
+      if (tb$num_rows == 0) next
+    }
     x <- lapply(stats::setNames(names(tb), names(tb)), function(k) {
       col <- tb[[k]]
       if (k %in% str_cols && !inherits(col$type, "DictionaryType")) col <- arrow::call_function("dictionary_encode", col)
@@ -430,15 +488,60 @@ gpq_convert <- function(basex_dir, store_dir = NULL, scenarios = NULL) {
   tr
 }
 
-# The serialization SHA-256 rebuilt from a node file, with its byte count, row count and rows per tag.
+# The windows of ids a node file of n rows is read in.
+.convert_windows <- function(n) {
+  per <- .convert_rows_per_pass()
+  from <- seq(0, max(n - 1, 0), by = per)
+  data.frame(from = from, to = pmin(from + per, n))
+}
+
+# The serialization SHA-256 rebuilt from a node file, window by window, with its byte count, row count and rows per
+# tag.
 .convert_verify <- function(file, progress = NULL) {
   t0 <- proc.time()[["elapsed"]]
-  tr <- .convert_load(file, progress)
-  h <- .basex_write_tree_hash(tr)
-  .basex_write_free(tr)
-  h$tag_counts <- h$tag_counts[h$tag_counts > 0]
-  h$seconds <- proc.time()[["elapsed"]] - t0
-  h
+  n <- .convert_rows(file)
+  win <- .convert_windows(n)
+  h <- .basex_write_hash_new()
+  on.exit(.basex_write_free(h, "hasher"), add = TRUE)
+  for (j in seq_len(nrow(win))) {
+    sub <- if (is.null(progress)) NULL else function(f) progress((j - 1 + f) / nrow(win))
+    tr <- .convert_load(file, sub, win$from[j], win$to[j])
+    .basex_write_hash_add(h, tr)
+    .basex_write_free(tr, "tree")
+  }
+  r <- .basex_write_hash_finish(h)
+  r$tag_counts <- r$tag_counts[r$tag_counts > 0]
+  r$seconds <- proc.time()[["elapsed"]] - t0
+  r
+}
+
+.convert_rows <- function(file) {
+  fh <- arrow::ReadableFile$create(file)
+  on.exit(fh$close(), add = TRUE)
+  arrow::ParquetFileReader$create(fh)$num_rows
+}
+
+# Records per element (1 + attributes + text) of a node file, for the BaseX writer: a light read of id, attr_order,
+# text and value.
+.convert_counts <- function(file) {
+  fh <- arrow::ReadableFile$create(file)
+  on.exit(fh$close(), add = TRUE)
+  rd <- arrow::ParquetFileReader$create(fh)
+  nms <- names(rd$GetSchema())
+  idx <- match(c("id", "attr_order", "text", "value"), nms) - 1L
+  cnt <- .basex_write_counts_new(rd$num_rows)
+  for (g in seq_len(rd$num_row_groups) - 1L) {
+    tb <- rd$ReadRowGroup(g, idx)
+    ord <- tb$attr_order
+    if (!inherits(ord$type, "DictionaryType")) ord <- arrow::call_function("dictionary_encode", ord)
+    ord <- as.vector(ord)
+    lv <- levels(ord)
+    nattr <- c(0L, lengths(strsplit(lv, ",", fixed = TRUE)))[ifelse(is.na(ord), 1L, as.integer(ord) + 1L)]
+    has_text <- as.vector(arrow::call_function("is_valid", tb$text)) |   # is.na() would also count NaN as missing
+      as.vector(arrow::call_function("is_valid", tb$value))
+    .basex_write_counts_add(cnt, as.vector(tb$id), 1L + nattr + has_text)
+  }
+  cnt
 }
 
 # ---- Parquet -> BaseX ---------------------------------------------------------------------------
@@ -513,13 +616,23 @@ gpq_to_basex <- function(db, out_dir, scenarios = NULL) {
   }
   for (i in seq_len(n)) {
     t1 <- proc.time()[["elapsed"]]
-    prog(i, "loading the node file", "load", 0)
-    tr <- .convert_load(sc$data_file[i], function(f) prog(i, "loading the node file", "load", 0.5 * f))
-    t_load <- proc.time()[["elapsed"]] - t1
-    prog(i, "writing the BaseX records", "write", 0.5)
+    prog(i, "counting the records of each element", "load", 0)
     docname <- if (is.na(sc$document[i])) sc$name[i] else sc$document[i]
-    r <- .basex_write_doc(w, tr, docname)
-    .basex_write_free(tr)
+    cnt <- .convert_counts(sc$data_file[i])
+    .basex_write_doc_begin(w, cnt, docname)
+    win <- .convert_windows(.convert_rows(sc$data_file[i]))
+    t_load <- 0
+    for (j in seq_len(nrow(win))) {
+      t2 <- proc.time()[["elapsed"]]
+      tr <- .convert_load(sc$data_file[i], function(f) prog(i, "loading the node file", "load", 0.5 * (j - 1 + f) / nrow(win)),
+                          win$from[j], win$to[j], ends = TRUE)
+      t_load <- t_load + proc.time()[["elapsed"]] - t2
+      prog(i, "writing the BaseX records", "write", 0.5 * j / nrow(win))
+      .basex_write_doc_add(w, tr)
+      .basex_write_free(tr, "tree")
+    }
+    r <- .basex_write_doc_end(w)
+    .basex_write_free(cnt, "counts")
     if (!is.na(expect[i]) && !identical(r$sha256, expect[i])) {
       .gpq_abort(NULL, sprintf("The document written for %s has SHA-256 %s; the store records %s.", sc$name[i],
                                r$sha256, expect[i]))
@@ -533,13 +646,13 @@ gpq_to_basex <- function(db, out_dir, scenarios = NULL) {
   time <- same(meta_time) %|NA|% format(floor(as.numeric(Sys.time()) * 1000), scientific = FALSE)
   fname <- same(meta_fname) %|NA|% ""
   .basex_write_close(w, .convert_basex_meta(time, fname))
-  .basex_write_free(w, writer = TRUE)
+  .basex_write_free(w, "writer")
   # read every document back with the reader
   for (i in seq_along(res)) {
     t1 <- proc.time()[["elapsed"]]
     prog(i, "reading the new database back", "check", 0.85)
-    x <- .basex_read_open(partial, res[[i]]$pre, tree = FALSE)
-    f <- .basex_read_run(x)
+    x <- .basex_read_open(partial, res[[i]]$pre)
+    f <- .basex_read_scan(x, "hash")
     .basex_read_close(x)
     if (!identical(f$sha256, res[[i]]$sha256) || f$bytes != res[[i]]$bytes) {
       .gpq_abort(NULL, sprintf("Reading %s back from the new database gives SHA-256 %s, not %s.", res[[i]]$scenario,

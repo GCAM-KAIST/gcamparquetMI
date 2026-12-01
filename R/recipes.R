@@ -8,7 +8,8 @@
 
 utils::globalVariables(c("num", "renew", "kid", "oid", "iid", "iname", "sec_id", "sec_name", "other_attrs", "text",
                          "vintage", "year", "child", "ccs", "kind", "task", "osum", "coef", "p", "upos", "ord",
-                         "cname", "src", "v", "pchain", "i", "j", "share", "stay", "nown"))
+                         "cname", "src", "v", "pchain", "i", "j", "share", "stay", "nown", "P", "oid", "did",
+                         "I", "pos", "provenance"))
 
 # ---- Registry -----------------------------------------------------------------------------------------------------
 
@@ -24,6 +25,13 @@ utils::globalVariables(c("num", "renew", "kid", "oid", "iid", "iname", "sec_id",
       title = "primary energy consumption with CCS by region (direct equivalent)",
       sha256 = c("3a405c7cea79aaccddedf72d2e90f5daad8e64e46041d169864790c412ded9b8"),
       positions = integer(), fun = function(...) .recipes_pe_ccs(...),
+      # the catalogue texts: the standard text differs from gcamreport only in its label rewrites; the mineral
+      # variant also leaves the mineral inputs out of the three input selections and more inputs out of the start set
+      variants = list(
+        list(sha256 = "15a6d01bf1a9b6cd7425d0f556b6385c33356caa36c14ac30f8e4a04bcb18920", position = 3L,
+             fun = function(db, b) .recipes_pe_ccs(db, b)),
+        list(sha256 = "c03b1e86021f566e63d5d56876871e513ef9092d7798e72d0aaa5da7ebd5c0e6", position = 3L,
+             fun = function(db, b) .recipes_pe_ccs(db, b, mineral_variant = TRUE))),
       tolerance = 1e-9, max_rel_diff = 0),
     land_allocation_crop_water = list(
       id = "land_allocation_crop_water", version = 1L,
@@ -36,9 +44,108 @@ utils::globalVariables(c("num", "renew", "kid", "oid", "iid", "iname", "sec_id",
       title = "CO2 emissions by sector (no bio) (excluding resource production)",
       sha256 = c("c09338f9461964561aa087d8f8dd4ea780cca7130af7c6d940a1c67f37798f8e"),
       positions = integer(), fun = function(...) .recipes_co2(...),
-      tolerance = 1e-9, max_rel_diff = 0)
+      # the catalogue texts trace //CO2[@name='CO2'] only (gcamreport: 'CO2' or 'CO2_FUG')
+      variants = list(
+        list(sha256 = "2d848fdb5ce285361308da2fe586aaac5ac54922a2622fa9a55e5b5c7c086b42", position = 278L,
+             fun = function(db, b) .recipes_co2(db, b, co2_names = "CO2"))),
+      tolerance = 1e-9, max_rel_diff = 0),
+    # 0.3.0; `variants`: one function per accepted text (the standard GCAM 9.1 text; the mineral variant adds
+    # contains(@name, '_mineral') to the electricity sectors). Checked against ModelInterface's own blocks.
+    primary_energy_avg_fossil = list(
+      id = "primary_energy_avg_fossil", version = 1L,
+      title = "primary energy consumption by region (avg fossil efficiency)",
+      variants = list(
+        list(sha256 = "68063541615ac2841140a72a754fb7d8c694874ceb961695cc162a8d28a31a15", position = 1L,
+             fun = .recipes_pe_family(avg = TRUE, elec = character(), mineral = FALSE, prim = "input_nowater")),
+        list(sha256 = "f8b4d18b6192ef867d08347cb7661b922bae7f82707cbad308da0b203ec19e5a", position = 1L,
+             fun = .recipes_pe_family(avg = TRUE, elec = character(), mineral = TRUE, prim = "input_nowater"))),
+      tolerance = 0, max_rel_diff = NA_real_),
+    primary_energy_direct = list(
+      id = "primary_energy_direct", version = 1L,
+      title = "primary energy consumption by region (direct equivalent)",
+      variants = list(
+        list(sha256 = "15b514ff896aefd3cdbe472f5e490bcc7219d99fc1ea6471d958265e622532dc", position = 2L,
+             fun = .recipes_pe_family(avg = FALSE, elec = character(), mineral = FALSE, prim = "input")),
+        list(sha256 = "80cab4343b2de5a115cf77e93fa64a7fe9c1703259a22cc2454d8c88109bcfc0", position = 2L,
+             fun = .recipes_pe_family(avg = FALSE, elec = character(), mineral = TRUE, prim = "input"))),
+      tolerance = 0, max_rel_diff = NA_real_),
+    primary_energy_direct_usa = list(
+      id = "primary_energy_direct_usa", version = 1L,
+      title = "primary energy consumption by region (direct equivalent)",
+      variants = list(
+        list(sha256 = "d8cc34faf64324bef6c069c2fef340ab0078f4c059d880d6a00f9b25fbcdeb7a", position = 348L,
+             fun = .recipes_pe_family(avg = FALSE, elec = .recipes_usa_gen, mineral = FALSE, prim = "input-energy")),
+        list(sha256 = "b92e1140e6e3d26e0f9892f6819bfb370c49f7b3c19a2c6ffd51b0c16b3d2b8d", position = 350L,
+             fun = .recipes_pe_family(avg = FALSE, elec = .recipes_usa_gen, mineral = TRUE, prim = "input-energy"))),
+      tolerance = 0, max_rel_diff = NA_real_),
+    # one text in both catalogue variants
+    floorspace_per_capita = list(
+      id = "floorspace_per_capita", version = 1L,
+      title = "building floorspace per capita",
+      sha256 = c("17d9463697fbf3091162988fd2e381a25783daed4d8b1f1761cf9fcf30c350a5"),
+      positions = c(72L, 73L), fun = function(...) .recipes_floorspace(...),
+      tolerance = 0, max_rel_diff = NA_real_),
+    # the two catalogue variants differ only in the label rewrites
+    co2_assigned_sector_nobio_exres = list(
+      id = "co2_assigned_sector_nobio_exres", version = 1L,
+      title = "CO2 emissions by assigned sector (no bio) (excluding resource production)",
+      sha256 = c("ab7856982cf0e27d00ad5c9820370922284f3d72e1a5bb2c310a9ecd9ee5fea2",
+                 "42a4a37de08a00c3b491c527842833ea2584fe1394f44606ded407980fff8d9e"),
+      positions = c(279L, 281L), fun = function(db, b) .recipes_co2(db, b, assigned = TRUE),
+      tolerance = 0, max_rel_diff = NA_real_),
+    # group="true" queries (ModelInterface's multi-table layout); the mineral variant leaves the mineral inputs
+    # out of the trace
+    h2_mhdv_by_fuel = list(
+      id = "h2_mhdv_by_fuel", version = 1L,
+      title = "primary inputs to H2 MHDV",
+      variants = list(
+        list(sha256 = "315abe9af39542197c33ab2f18acdd6d7cb283d3e6e01fa430eb6e2df0069993", position = 54L,
+             fun = .recipes_by_primary(function(nodes, kids) {
+               .recipes_in(nodes[type %in% "input"], kids[type %in% "sector" & name %in% "H2 MHDV"])
+             }, step = "input", minerals = FALSE)),
+        list(sha256 = "c8924192f348a70d28f39de5cfe6a6125fba59737a83f68a03ce66121c0b17a8", position = 55L,
+             fun = .recipes_by_primary(function(nodes, kids) {
+               .recipes_in(nodes[type %in% "input" & !(name %in% .recipes_minerals)],
+                           kids[type %in% "sector" & name %in% "H2 MHDV"])
+             }, step = "input", minerals = TRUE))),
+      tolerance = 0, max_rel_diff = NA_real_),
+    delivered_gas_by_fuel = list(
+      id = "delivered_gas_by_fuel", version = 1L,
+      title = "delivered gas energy by primary fuel",
+      variants = list(
+        list(sha256 = "8b9eedc471670e90c3c972a5f37ef678242642310bdec7eb2d40007256bb0c46", position = 62L,
+             fun = .recipes_by_primary(function(nodes, kids) {
+               sec <- kids[type %in% "sector" & name %in% "delivered gas"]
+               .recipes_in(nodes[type %in% "input"], nodes[parent %in% sec$id & type %in% "subsector" & name %in% "delivered gas"])
+             }, step = "input", minerals = FALSE)),
+        list(sha256 = "d446448cccf8623a11179098f61e8de474d703d2c526cfc9697b0f0a2643a9fa", position = 63L,
+             fun = .recipes_by_primary(function(nodes, kids) {
+               sec <- kids[type %in% "sector" & name %in% "delivered gas"]
+               .recipes_in(nodes[type %in% "input"], nodes[parent %in% sec$id & type %in% "subsector" & name %in% "delivered gas"])
+             }, step = "input", minerals = TRUE))),
+      tolerance = 0, max_rel_diff = NA_real_),
+    ldv_energy_by_fuel = list(
+      id = "ldv_energy_by_fuel", version = 1L,
+      title = "LDV energy by primary fuel",
+      variants = list(
+        list(sha256 = "c47d38197cc83eda3a976130b893eebb774e4c44c8a4f2a06d6860f68f552cf0", position = 172L,
+             fun = .recipes_by_primary(function(nodes, kids) {
+               sec <- kids[type %in% "sector" & name %in% "trn_pass_road"]
+               .recipes_in(nodes[type %in% "input"], nodes[parent %in% sec$id & type %in% "subsector" & name %in% "LDV"])
+             }, step = "input-energy", minerals = FALSE)),
+        list(sha256 = "3ba90a98ec48d585a676d017cbfa2d64623afae6f9266f68c2fb729536e8fb8e", position = 173L,
+             fun = .recipes_by_primary(function(nodes, kids) {
+               sec <- kids[type %in% "sector" & !is.na(name) & startsWith(name, "trn_pasg_road_ldv_") &
+                             name != "trn_pasg_road_ldv_pass"]
+               .recipes_in(nodes[type %in% "input" & !(!is.na(name) & startsWith(name, "trn_")) &
+                                   !(name %in% .recipes_minerals)], sec)
+             }, step = "input-energy", minerals = TRUE))),
+      tolerance = 0, max_rel_diff = NA_real_)
   )
 }
+
+# The GCAM-USA electricity sectors of the GCAM-USA primary energy query (besides electricity and elec_*).
+.recipes_usa_gen <- c("base load generation", "intermediate generation", "subpeak generation", "peak generation")
 
 #' List the registered recipes
 #'
@@ -57,7 +164,7 @@ gpq_recipes <- function() {
              version = vapply(reg, `[[`, integer(1), "version"),
              provenance = vapply(reg, .recipes_provenance, ""),
              title = vapply(reg, `[[`, "", "title"),
-             sha256 = vapply(reg, function(r) paste(r$sha256, collapse = ","), ""),
+             sha256 = vapply(reg, function(r) paste(.recipes_hashes(r), collapse = ","), ""),
              tolerance = vapply(reg, `[[`, numeric(1), "tolerance"),
              max_rel_diff = vapply(reg, `[[`, numeric(1), "max_rel_diff"))
 }
@@ -71,12 +178,17 @@ gpq_recipes <- function() {
   digest::digest(q, algo = "sha256", serialize = FALSE)
 }
 
-# The recipe for a query text, or NULL.
+# The recipe for a query text (with the function of the matching variant), or NULL.
 .recipes_find <- function(xml) {
   h <- .recipes_hash(xml)
-  for (r in .recipes_registry()) if (h %in% r$sha256) return(r)
+  for (r in .recipes_registry()) {
+    if (h %in% r$sha256) return(r)
+    for (v in r$variants) if (identical(v$sha256, h)) { r$fun <- v$fun; return(r) }
+  }
   NULL
 }
+
+.recipes_hashes <- function(r) c(r$sha256, vapply(r$variants, `[[`, "", "sha256"))
 
 # ---- Numbers as BaseX 9.5 writes and reads them -------------------------------------------------------------------
 
@@ -186,7 +298,14 @@ gpq_recipes <- function() {
 }
 
 # Round trip through text: the value an XQuery reads back from `text { x }`.
-.recipes_rt <- function(x) .recipes_num(.recipes_text(x))
+# Only a finite value in [1e-6, 0.1) can change: elsewhere the text holds every shortest digit (E notation, an
+# integer, or at most 17 significant digits within 17 fraction digits), which reads back as the same double.
+.recipes_rt <- function(x) {
+  ax <- abs(x)
+  w <- which(ax >= 1e-6 & ax < 0.1)
+  if (length(w)) x[w] <- .recipes_num(.recipes_text(x[w]))
+  x
+}
 
 # Left-to-right double addition (XQuery sum over a sequence); sum(()) is 0.
 .recipes_sum <- function(v) {
@@ -247,12 +366,17 @@ gpq_recipes <- function() {
 
 # Documents and region rows for one (scenario string, region): tokenize($scenario, ' '), then
 # collection()/scenario[@name = s[1] and @date = s[2]]/world/*[@type='region' and @name=$region].
-.recipes_trees <- function(db, scen, region) {
+# split = "last": the name is every token but the last, joined by spaces, and the date the last token
+# (string-join($scenario_split[position() < last()], ' ')).
+.recipes_trees <- function(db, scen, region, split = c("first2", "last")) {
+  split <- match.arg(split)
   p <- strsplit(scen, " ", fixed = TRUE)[[1]]
   if (length(p) < 2L) return(list())
+  nm <- if (split == "last") paste(p[-length(p)], collapse = " ") else p[1]
+  dt <- if (split == "last") p[length(p)] else p[2]
   sc <- db$scenarios
   out <- list()
-  for (i in which(sc$name == p[1] & sc$date == p[2])) {
+  for (i in which(sc$name == nm & sc$date == dt)) {
     env <- .evaluate_env(db, i)
     sk <- .evaluate_skeleton(env)
     reg <- sk[depth == 2L & type == "region" & name == region]
@@ -305,6 +429,10 @@ gpq_recipes <- function() {
   r <- copy(rows)
   if (is.unsorted(r$g)) r <- r[order(g)]
   r[, `:=`(id = eid[g] + data.table::rowid(g), parent = eid[g], depth = edepth[g] + 1L, end_id = NA_integer_)]
+  # a computed value travels as BaseX's text; the MI table sums the double Java reads from it (an unparsable
+  # text such as "INF" is reported by the table as ModelInterface's NumberFormatException)
+  miss <- which(is.na(r$value) & !is.nan(r$value) & !is.na(r$text))
+  if (length(miss)) r[miss, value := .recipes_num(text)]
   nodes <- rbindlist(list(base, outer[, cols, with = FALSE], el[, cols, with = FALSE]), use.names = TRUE)
   list(nodes = nodes[order(id)], res = r[, cols, with = FALSE])
 }
@@ -319,13 +447,78 @@ gpq_recipes <- function() {
   list(elems = elems, rows = rows)
 }
 
-# Value-element rows (copies of `first` rows' attributes with new numbers) in the layout .recipes_doc expects.
-.recipes_rows <- function(src, num, text) {
-  data.table(tag = src$tag, name = src$name, type = src$type, year = src$year, vintage = src$vintage,
-             unit = src$unit, other_attrs = src$other_attrs, value = NA_real_, text = text, num = num)
+# ---- Driver -------------------------------------------------------------------------------------------------------
+
+# One ModelInterface block of a calculated query, computed by its recipe: the run function's binding
+# (RunFunctionQueryBinding: the chosen scenario items as "name date", the region list, 'Global' for every region),
+# the result chunks labelled by the MI labeller, then the same table model as native queries.
+.recipes_block <- function(db, docs, spec, regions, recipe, properties = NULL, position = NA_integer_, tidy = TRUE) {
+  title <- spec$title
+  prov <- .recipes_provenance(recipe)
+  blk <- list(title = title, position = position, regions = regions, query = NA_character_, table = NULL,
+              tidy = NULL, error = NULL, provenance = prov, group = isTRUE(spec$group))
+  old <- options(datatable.auto.index = FALSE)
+  on.exit(options(old), add = TRUE)
+  is_global <- length(regions) == 1L && identical(regions[[1]], "Global")
+  sc <- db$scenarios
+  sel <- sc[docs]
+  sel <- sel[!duplicated(paste(name, date, sep = "\r"))]
+  b <- list(scen = paste(sel$name, sel$date), regions = if (is_global) .evaluate_all_regions(db) else regions,
+            is_global = is_global)
+  collapse <- .evaluate_collapse_list(spec)
+  res <- tryCatch({
+    chunks <- recipe$fun(db, b)
+    labs <- lapply(chunks, function(ch) {
+      if (!nrow(ch$res)) return(NULL)
+      env <- ch$env
+      if (is.null(env)) { env <- new.env(parent = emptyenv()); env$skel <- ch$nodes }
+      .label_results(env, ch$res, spec, collapse, is_global)
+    })
+    labs <- labs[!vapply(labs, is.null, logical(1))]
+    lab <- if (length(labs)) rbindlist(labs, use.names = TRUE) else
+      .label_results(.recipes_empty_env(), .recipes_empty_res(), spec, collapse, is_global)
+    # tidy output keeps values that ModelInterface cannot parse (its block is then an error line)
+    acc <- .table_block(lab, spec, title, properties, parse_numbers = !tidy, keep_rows = isTRUE(spec$group))
+    if (isTRUE(spec$group)) {
+      # group="true": ModelInterface's multi-table layout; the tidy rows are the cells of its sub-tables
+      w <- .table_multi(acc, spec, title)
+      if (tidy) setattr(w, "tidy", attr(.table_wide(acc, spec, title, tidy = TRUE), "tidy"))
+    } else {
+      w <- .table_wide(acc, spec, title, tidy = tidy)
+    }
+    td <- attr(w, "tidy")
+    if (tidy && !is.null(td) && nrow(td)) {
+      td <- copy(td)
+      td[, provenance := prov]
+      setattr(w, "tidy", td)
+    }
+    w
+  }, gpq_error_mi_query = function(e) structure(list(message = conditionMessage(e)), class = "mi_error"))
+  if (inherits(res, "mi_error")) blk$error <- res$message else { blk$table <- res; blk$tidy <- attr(res, "tidy") }
+  blk
 }
 
-# ---- Driver -------------------------------------------------------------------------------------------------------
+.recipes_empty_env <- function() { e <- new.env(parent = emptyenv()); e$skel <- .recipes_empty_res(); e }
+.recipes_empty_res <- function() {
+  data.table(id = integer(), parent = integer(), depth = integer(), tag = character(), name = character(),
+             type = character(), year = integer(), vintage = integer(), unit = character(),
+             other_attrs = character(), value = numeric(), text = character(), end_id = integer())
+}
+
+# The recipe registered for a calculated query, or an error that says why there is none: no recipe for the title,
+# or a recipe for the title whose registered text differs (a changed definition is never run by an old recipe).
+.recipes_for <- function(xml, spec) {
+  r <- .recipes_find(xml)
+  if (!is.null(r)) return(r)
+  same <- Filter(function(x) identical(x$title, spec$title), .recipes_registry())
+  .gpq_abort("gpq_error_calculated_query",
+             if (length(same)) {
+               sprintf("The query '%s' is a calculated query whose text differs from the one recipe '%s' was written for (SHA-256 %s): not run.",
+                       spec$title, same[[1]]$id, .recipes_hash(xml))
+             } else {
+               sprintf("The query '%s' is a calculated query: not run by the engine, and no recipe is registered.", spec$title)
+             }, query = spec$title)
+}
 
 # Records for rgcam mode: run the recipe, label its result chunks as RunMIQuery does, assemble the CSV records.
 .recipes_rgcam_records <- function(db, recipe, spec, scenarios, regions) {
@@ -333,6 +526,7 @@ gpq_recipes <- function() {
   old <- options(datatable.auto.index = FALSE)
   on.exit(options(old), add = TRUE)
   b <- .recipes_binding(db, scenarios, regions)
+  b$need_text <- TRUE                              # rgcam reads BaseX's text of every value
   collapse <- .evaluate_collapse_list(spec)
   chunks <- recipe$fun(db, b)
   labs <- lapply(chunks, function(ch) {
@@ -459,21 +653,22 @@ gpq_recipes <- function() {
                               "regional sugar for ethanol", "regional sugarbeet for ethanol",
                               "regional woodpulp for energy")
 
-# local:run-input-by-primary.
-.recipes_pe_ccs <- function(db, b) {
+# local:run-input-by-primary. `mineral_variant`: the mineral variant's text, which leaves the mineral inputs out of
+# the input selections and excludes more start inputs (transport services and the minerals).
+.recipes_pe_ccs <- function(db, b, mineral_variant = FALSE) {
   chunks <- list()
   for (s in b$scen) for (r in b$regions) {
     trees <- .recipes_trees(db, s, r)
     if (!length(trees)) next
     tr <- .recipes_one_tree(trees)
     rt <- .recipes_region(tr, c("keyword", "demand-physical", "physical-output"))
-    flat <- .recipes_pe_region(rt, tr$reg)
+    flat <- .recipes_pe_region(rt, tr$reg, mineral_variant)
     if (length(flat)) chunks[[length(chunks) + 1L]] <- .recipes_doc_chunk(tr, flat)
   }
   chunks
 }
 
-.recipes_pe_region <- function(rt, reg) {
+.recipes_pe_region <- function(rt, reg, mineral_variant = FALSE) {
   nodes <- rt$nodes; lv <- rt$leaves
   secs <- nodes[parent == reg$id & type %in% "sector"]
   kw <- lv[tag == "keyword"]
@@ -484,9 +679,20 @@ gpq_recipes <- function() {
   po <- lv[tag == "physical-output"]
   inp <- nodes[type %in% "input"]
   okin <- .recipes_ok_inputs(inp)
+  if (mineral_variant) okin <- okin[!(name %in% .recipes_minerals)]
   qual <- secs[name %in% "unconventional oil production" | id %in% kw$parent[fe]]
   cur <- .recipes_in(inp, qual)
-  cur <- cur[!(name %in% .recipes_pe_stop_inputs)]
+  stop_in <- .recipes_pe_stop_inputs
+  if (mineral_variant) {
+    stop_in <- c(stop_in, .recipes_minerals,
+                 "trn_aviation_intl_pass", "trn_ship_intl_pass", "trn_dom_ship_pass", "trn_fret_rail_pass",
+                 "trn_fret_road_pass", "trn_fret_road_lt_bev_pass", "trn_fret_road_mt_bev_pass",
+                 "trn_fret_road_ht_bev_pass", "trn_pasg_cycle_pass", "trn_pasg_aviation_dom_pass", "trn_pasg_hsr_pass",
+                 "trn_pasg_rail_pass", "trn_pasg_road_pass", "trn_pasg_road_bus_pass", "trn_pasg_road_ldv_pass",
+                 "trn_pasg_road_ldv_2_3W_pass", "trn_pasg_road_ldv_4w_pass", "trn_bus_bev_pass",
+                 "trn_pasg_road_ldv_4W_mc_bev_pass", "trn_pasg_road_ldv_4W_hc_bev_pass", "trn_pasg_road_ldv_4W_lc_bev_pass")
+  }
+  cur <- cur[!(name %in% stop_in)]
   if (!nrow(cur)) return(list())
   op <- nodes[tag == "output-primary"]
   # a following keyword sibling with @primary-renewable marks a renewable output (its value names the input)
@@ -695,30 +901,44 @@ gpq_recipes <- function() {
 
 # local:run-emiss-by-enduse: the CO2 emissions of the sectors other than the six bio sectors (stored nodes), then the
 # bio sectors' CO2 traced to the sectors that use their output.
-.recipes_co2 <- function(db, b) {
+# `assigned`: the query "CO2 emissions by assigned sector (no bio) (excluding resource production)": every sector
+# with a CO2 element is traced (no stored part), with //CO2 of any name, the stop list of that query and the output
+# shares alone as coefficients (nothing stays in a using sector).
+# `co2_names`: the names of the CO2 elements traced from the bio sectors.
+.recipes_co2 <- function(db, b, assigned = FALSE, co2_names = c("CO2", "CO2_FUG")) {
   chunks <- list()
   for (s in b$scen) for (r in b$regions) {
     trees <- .recipes_trees(db, s, r)
     if (!length(trees)) next
     tr <- .recipes_one_tree(trees)
-    rt <- .recipes_region(tr, c("emissions", "demand-physical", "physical-output", "carbon-content"))
-    out <- .recipes_co2_region(rt, tr$reg)
+    rt <- .recipes_region(tr, c("emissions", "demand-physical", if (!assigned) c("physical-output", "carbon-content")))
+    out <- .recipes_co2_region(rt, tr$reg, assigned, co2_names)
     if (nrow(out$native)) chunks[[length(chunks) + 1L]] <- .recipes_db_chunk(tr, out$native)
     if (!is.null(out$flat)) chunks[[length(chunks) + 1L]] <- .recipes_doc_chunk(tr, out$flat)
   }
   chunks
 }
 
-.recipes_co2_region <- function(rt, reg) {
+.recipes_co2_region <- function(rt, reg, assigned = FALSE, co2_names = c("CO2", "CO2_FUG")) {
   nodes <- rt$nodes; lv <- rt$leaves
   secs <- nodes[parent == reg$id & type %in% "sector"]
   em <- lv[tag == "emissions"]
   co2n <- nodes[tag == "CO2"]
-  # $currTree/*[@type='sector' and not(@name = bio)]//CO2[@type='GHG' and @name='CO2']/emissions/text()
-  nb <- secs[!(name %in% .recipes_co2_bio)]
-  c1 <- .recipes_in(co2n[type %in% "GHG" & name %in% "CO2"], nb)
-  native <- em[parent %in% c1$id]
-  ces <- secs[name %in% .recipes_co2_bio]
+  if (assigned) {
+    # $currTree/*[@type='sector' and descendant::CO2], in document order
+    native <- em[0]
+    k <- findInterval(co2n$id, secs$id)
+    inside <- k > 0L
+    inside[inside] <- co2n$id[inside] < secs$end_id[k[inside]]
+    ces <- secs[sort(unique(k[inside]))]
+    stop_list <- c("unconventional oil production", "electricity", "cement", "N fertilizer", "iron and steel")
+  } else {
+    # $currTree/*[@type='sector' and not(@name = bio)]//CO2[@type='GHG' and @name='CO2']/emissions/text()
+    nb <- secs[!(name %in% .recipes_co2_bio)]
+    c1 <- .recipes_in(co2n[type %in% "GHG" & name %in% "CO2"], nb)
+    native <- em[parent %in% c1$id]
+    ces <- secs[name %in% .recipes_co2_bio]
+  }
   if (!nrow(ces)) return(list(native = native, flat = NULL))
   dp <- lv[tag == "demand-physical"]
   po <- lv[tag == "physical-output"]
@@ -741,8 +961,8 @@ gpq_recipes <- function() {
   queue <- unique(ces$name)
   while (length(queue)) {
     nm <- queue[1]; queue <- queue[-1]
-    if (!is.null(coefs[[nm]]) || nm == "traded unconventional oil" || !nm %in% secs$name ||
-        .recipes_co2_carbon(nm) == 0) next
+    if (!is.null(coefs[[nm]]) || !nm %in% secs$name ||
+        (if (assigned) nm %in% stop_list else nm == "traded unconventional oil" || .recipes_co2_carbon(nm) == 0)) next
     ui <- inp[if (is.null(inp_by_name[[nm]])) integer() else inp_by_name[[nm]]]
     use <- unique(ui[!is.na(sec_id)][order(sec_id)]$sec_name)
     tot <- .recipes_by_vintage(dp[.recipes_rows(dp_bp, ui$id)])
@@ -751,6 +971,13 @@ gpq_recipes <- function() {
     outs <- list()
     for (o in use) {
       csi <- ui[sec_name %in% o]
+      if (assigned) {
+        # element coef { $outputSum div $inputSum }: the share alone (a carbon ratio of 1 passes it on unchanged)
+        osum <- .recipes_sum_at(dp[.recipes_rows(dp_bp, csi$id)], tot$u)
+        outs[[length(outs) + 1L]] <- list(name = o, share = stats::setNames(.recipes_rt(osum / isum), tot$u),
+                                          cr = stats::setNames(rep(1, length(tot$u)), tot$u))
+        next
+      }
       tids <- sort(unique(csi$parent))
       techs <- nodes[findInterval(tids, nodes$id)]   # nodes are sorted by id, and every parent is a node
       osum <- .recipes_sum_at(dp[.recipes_rows(dp_bp, csi$id)], tot$u)
@@ -774,7 +1001,7 @@ gpq_recipes <- function() {
                  cr = unname(o$cr))
     }))
   }))
-  c2 <- co2n[name %in% c("CO2", "CO2_FUG")]
+  c2 <- if (assigned) co2n else co2n[name %in% co2_names]
   top <- unique(ces$name)
   tk <- data.table(task = seq_along(top), name = top, ccs = FALSE, path = sprintf("%05d", seq_along(top)))
   vl <- rbindlist(lapply(seq_along(top), function(k) {
@@ -802,4 +1029,333 @@ gpq_recipes <- function() {
                                   name = lt$name, type = "sector"),
                rows = rows[order(g)])
   list(native = native, flat = flat)
+}
+
+# ---- Recipes: primary energy consumption by region (direct equivalent, avg fossil efficiency, GCAM-USA) -----------
+
+# local:run-primary-energy, one function for the catalogue variants. Per (scenario, region): renewable outputs of the
+# electricity sectors, of H2 central production and of H2 forecourt production, each re-wrapped as a constructed
+# input/demand-physical document (name: the @primary-renewable of every following keyword sibling, space-joined;
+# value: the output, or with `avg` the output divided by the weighted average fossil efficiency, written as BaseX
+# writes it); then the stored primaries (inputs before a keyword with @primary-consumption) and traditional biomass.
+#   elec:  the named electricity sectors (besides starts-with 'elec_');
+#   mineral: the mineral variant's contains(@name, '_mineral');
+#   prim:  "input" (any input), "input_nowater" (not contains 'water'), "input-energy" (that tag only).
+.recipes_pe_family <- function(avg, elec, mineral, prim) {
+  force(avg); force(elec); force(mineral); force(prim)
+  function(db, b) {
+    chunks <- list()
+    for (s in b$scen) for (r in b$regions) {
+      trees <- .recipes_trees(db, s, r, split = "last")
+      if (!length(trees)) next
+      parts <- lapply(trees, function(tr) .recipes_pe_tree(tr, avg, elec, mineral, prim))
+      # constructed documents in creation order (electricity, H2 central, H2 forecourt; trees in collection
+      # order), then the stored nodes in document order
+      for (op in 1:3) for (k in seq_along(trees)) {
+        f <- parts[[k]]$renew[[op]]
+        if (!is.null(f) && nrow(f$rows)) chunks[[length(chunks) + 1L]] <- .recipes_doc_chunk(trees[[k]], f)
+      }
+      for (k in seq_along(trees)) {
+        st <- parts[[k]]$stored
+        if (nrow(st)) chunks[[length(chunks) + 1L]] <- .recipes_db_chunk(trees[[k]], st)
+      }
+    }
+    chunks
+  }
+}
+
+.recipes_pe_tree <- function(tr, avg, elec, mineral, prim) {
+  rt <- .recipes_region(tr, c("keyword", "physical-output", "demand-physical", if (avg) "IO-coefficient"))
+  nodes <- rt$nodes; lv <- rt$leaves; reg <- tr$reg
+  kids <- nodes[parent == reg$id]
+  kw <- lv[tag == "keyword"]
+  pr <- .evaluate_attr(kw, "primary-renewable")
+  pc <- .evaluate_attr(kw, "primary-consumption")
+  op <- nodes[tag == "output-primary"]
+  po <- lv[tag == "physical-output"]
+  dp <- lv[tag == "demand-physical"]
+  # output-primary elements that precede (same parent) a keyword of `kws`, in document order
+  before <- function(rows, kws) {
+    if (!nrow(kws) || !nrow(rows)) return(rows[0])
+    mx <- kws[, list(mx = max(id)), by = parent]
+    m <- mx$mx[match(rows$parent, mx$parent)]
+    rows[!is.na(m) & rows$id < m]
+  }
+  kwr <- kw[!is.na(pr)]
+  kwr_val <- pr[!is.na(pr)]
+  renew <- function(S, E) {
+    if (!nrow(S)) return(NULL)
+    outs <- before(op, .recipes_in(kwr, S))
+    pos <- po[parent %in% outs$id]
+    if (!nrow(pos)) return(NULL)
+    # name: @primary-renewable of every keyword sibling after the output-primary, in document order
+    j <- data.table(parent = kwr$parent, kid = kwr$id, val = kwr_val)[outs[, list(parent, oid = id)], on = "parent",
+                                                                       allow.cartesian = TRUE, nomatch = NULL][kid > oid]
+    setorderv(j, c("oid", "kid"))
+    nm <- j[, list(nm = paste(val, collapse = " ")), by = oid]
+    names_of <- nm$nm[match(pos$parent, nm$oid)]
+    names_of[is.na(names_of)] <- ""
+    unit <- pos$unit
+    unit[is.na(unit)] <- ""                         # attribute unit {$output/@unit}: an absent unit gives ""
+    if (avg) {
+      eff <- .recipes_pe_eff(nodes, lv, op, before(op, .recipes_in(kw[!is.na(.evaluate_attr(kw, "average-fossil-efficiency"))], E)))
+      e <- unname(eff[as.character(pos$vintage)])
+      keep <- !is.na(e) | (as.character(pos$vintage) %in% names(eff))   # a missing efficiency drops the value
+      pos <- pos[keep]; names_of <- names_of[keep]; unit <- unit[keep]; e <- e[keep]
+      txt <- .recipes_text(pos$num / e)
+      vals <- NA_real_
+    } else {
+      txt <- pos$text; vals <- pos$value               # text { $output }: the stored value, copied
+    }
+    if (!nrow(pos)) return(NULL)
+    elems <- data.table(outer_tag = NA_character_, outer_name = NA_character_, tag = "input", name = names_of,
+                        type = "input")
+    rows <- data.table(g = seq_len(nrow(pos)), tag = "demand-physical", name = NA_character_, type = NA_character_,
+                       year = NA_integer_, vintage = pos$vintage, unit = unit, other_attrs = NA_character_,
+                       value = vals, text = txt)
+    list(elems = elems, rows = rows)
+  }
+  is_elec <- kids$type %in% "sector" & (kids$name %in% c("electricity", "elect_td_bld", elec) |
+                                          startsWith(kids$name, "elec_") |
+                                          (mineral & grepl("_mineral", kids$name, fixed = TRUE)))
+  is_elec_eff <- kids$type %in% "sector" & (kids$name %in% "electricity" | startsWith(kids$name, "elec_"))
+  h2c <- kids[tag == "supplysector" & name %in% "H2 central production"]
+  h2f <- kids[tag == "supplysector" & name %in% "H2 forecourt production"]
+  out <- list(renew = list(renew(kids[is_elec %in% TRUE], kids[is_elec_eff %in% TRUE]), renew(h2c, h2c), renew(h2f, h2f)))
+  # stored: inputs before a keyword with @primary-consumption, and inputs named traditional biomass
+  inp <- switch(prim,
+                "input" = nodes[type %in% "input"],
+                "input_nowater" = nodes[type %in% "input" & !(!is.na(name) & grepl("water", name, fixed = TRUE))],
+                "input-energy" = nodes[tag == "input-energy"])
+  pin <- before(inp, kw[!is.na(pc)])
+  tb <- nodes[type %in% "input" & name %in% "traditional biomass"]
+  ids <- sort(unique(c(pin$id, tb$id)))
+  out$stored <- dp[parent %in% ids]
+  out
+}
+
+# local:get-weighted-eff: per vintage of the outputs' physical-output, sum(output div IO-coefficient of the first
+# following input-energy) div sum(output), written as text and read back. An output without a coefficient adds
+# nothing; two coefficients are BaseX's XPTY0004.
+.recipes_pe_eff <- function(nodes, lv, op, outs) {
+  po <- lv[tag == "physical-output" & parent %in% outs$id]
+  if (!nrow(po)) return(stats::setNames(numeric(), character()))
+  ie <- nodes[tag == "input-energy"]
+  j <- ie[, list(parent, iid = id)][outs[, list(parent, oid = id)], on = "parent", allow.cartesian = TRUE,
+                                    nomatch = NULL][iid > oid]
+  first_ie <- j[, list(iid = min(iid)), by = oid]
+  io <- lv[tag == "IO-coefficient" & parent %in% first_ie$iid]
+  v <- as.character(po$vintage)
+  u <- unique(v)
+  ie_id <- first_ie$iid[match(po$parent, first_ie$oid)]
+  key_io <- paste(io$parent, io$vintage, sep = "\r")
+  if (anyDuplicated(key_io)) {
+    dup <- key_io[duplicated(key_io)]
+    if (any(paste(ie_id, v, sep = "\r") %in% dup)) {
+      .evaluate_mi_error("org.basex.query.QueryException: [XPTY0004] Item expected, sequence found.")
+    }
+  }
+  coef <- io$num[match(paste(ie_id, v, sep = "\r"), key_io)]
+  g <- match(v, u)
+  has <- !is.na(coef) | is.nan(coef)               # an output without a coefficient adds nothing
+  unweighted <- .recipes_gsum(g[has], po$num[has] / coef[has], length(u))
+  weight <- .recipes_gsum(g, po$num, length(u))
+  stats::setNames(.recipes_rt(unweighted / weight), u)
+}
+
+# ---- Recipe: building floorspace per capita ------------------------------------------------------------------------
+
+# local:run-get-percapita: per (scenario, region) and building-node-input under a top-level gcam-consumer, in
+# document order, one document scenario/region/gcam-consumer/input with a demand-physical per floorspace year:
+# floorspace div the consumer's subregional-population of that year * 1000000 (billion m^2 per thousand persons),
+# written as BaseX writes it. A year without a population gives no text node and is dropped; two populations for a
+# year are BaseX's XPTY0004.
+.recipes_floorspace <- function(db, b) {
+  chunks <- list()
+  for (s in b$scen) for (r in b$regions) {
+    for (tr in .recipes_trees(db, s, r, split = "last")) {
+      f <- .recipes_floorspace_tree(tr)
+      if (!is.null(f)) chunks[[length(chunks) + 1L]] <- .recipes_doc_chunk(tr, f)
+    }
+  }
+  chunks
+}
+
+.recipes_floorspace_tree <- function(tr) {
+  rt <- .recipes_region(tr, c("floorspace", "subregional-population"))
+  nodes <- rt$nodes; lv <- rt$leaves
+  cons <- nodes[tag == "gcam-consumer" & parent == tr$reg$id]
+  bni <- nodes[tag == "building-node-input"]
+  if (!nrow(cons) || !nrow(bni)) return(NULL)
+  k <- findInterval(bni$id, cons$id)
+  inside <- k > 0L
+  inside[inside] <- bni$id[inside] < cons$end_id[k[inside]]
+  bni <- bni[inside]; k <- k[inside]
+  if (!nrow(bni)) return(NULL)
+  fs <- lv[tag == "floorspace" & parent %in% bni$id]
+  if (!nrow(fs)) return(NULL)
+  g <- match(fs$parent, bni$id)
+  fs <- fs[order(g, id)]; g <- sort(g)
+  pop <- lv[tag == "subregional-population" & parent %in% cons$id]
+  key_pop <- paste(pop$parent, pop$year, sep = "\r")
+  key_fs <- paste(cons$id[k[g]], fs$year, sep = "\r")
+  if (anyDuplicated(key_pop) && any(key_fs %in% key_pop[duplicated(key_pop)])) {
+    .evaluate_mi_error("org.basex.query.QueryException: [XPTY0004] Item expected, sequence found.")
+  }
+  p <- pop$num[match(key_fs, key_pop)]
+  keep <- !is.na(p) | is.nan(p)
+  if (!any(keep)) return(NULL)
+  # $consumer/@*: the attributes of the consumer above the input's parent (none when the parent is the consumer)
+  outer_name <- ifelse(bni$parent == cons$id[k], NA_character_, cons$name[k])
+  elems <- data.table(outer_tag = "gcam-consumer", outer_name = outer_name, tag = "input", name = bni$name,
+                      type = "input")
+  rows <- data.table(g = g[keep], tag = "demand-physical", name = NA_character_, type = NA_character_,
+                     year = NA_integer_, vintage = fs$year[keep], unit = "m^2/person", other_attrs = NA_character_,
+                     value = NA_real_, text = .recipes_text((fs$num[keep] / p[keep]) * 1e6))
+  list(elems = elems, rows = rows)
+}
+
+# ---- Recipes: primary inputs to H2 MHDV, delivered gas energy by primary fuel, LDV energy by primary fuel ---------
+
+.recipes_minerals <- c("steel", "aluminium", "silicon", "copper", "graphite", "lithium", "cobalt", "nickel",
+                       "manganese", "neodymium", "tellurium", "vanadium", "platinum", "potash", "phosphate",
+                       "caustic potash")
+.recipes_trace_stop <- c("biomass", "traded unconventional oil", "regional corn for ethanol", "regional biomassOil",
+                         "regional sugar for ethanol", "regional sugarbeet for ethanol")
+
+# local:run-input-by-primary: per (scenario, region) and distinct start input name (document order), the start
+# inputs' demand-physical nodes traced by local:trace-inputs; one document scenario/region/input per traced end.
+#   start(nodes, kids): the start inputs, in document order (kids: the region's children);
+#   step: the inputs that follow an output-primary: "input" (*[@type='input']) or "input-energy" (that tag);
+#   minerals: the mineral variant's exclusion of the mineral inputs in the step.
+.recipes_by_primary <- function(start, step, minerals) {
+  force(start); force(step); force(minerals)
+  function(db, b) {
+    chunks <- list()
+    for (s in b$scen) for (r in b$regions) {
+      trees <- .recipes_trees(db, s, r)
+      if (!length(trees)) next
+      tr <- .recipes_one_tree(trees)
+      f <- .recipes_trace_inputs(tr, start, step, minerals, isTRUE(b$need_text))
+      if (!is.null(f)) chunks[[length(chunks) + 1L]] <- .recipes_doc_chunk(tr, f)
+    }
+    chunks
+  }
+}
+
+# local:trace-inputs, breadth first. A call ends (its nodes are copied into an input element named after it) when
+# the name is in the stop list, is not a sector of the region, or the left-to-right sum of its nodes is below 0.001.
+# Otherwise each node o goes on to every input name that follows an output-primary of that name (in order of first
+# appearance) as o * (I div T), written as text and read back, where I > 0: I = the input's demand of o's vintage
+# summed over those outputs, T = the outputs of that vintage. Ends come out depth first.
+# need_text: write the text of computed values (rgcam output reads it); otherwise only the numbers, which are what
+# BaseX's text reads back as (the MI table sums them), with text kept for values Java cannot parse.
+.recipes_trace_inputs <- function(tr, start, step, minerals, need_text = FALSE) {
+  rt <- .recipes_region(tr, c("physical-output", "demand-physical"))
+  nodes <- rt$nodes; lv <- rt$leaves; reg <- tr$reg
+  kids <- nodes[parent == reg$id]
+  st <- start(nodes, kids)
+  if (!nrow(st)) return(NULL)
+  sector_names <- kids[type %in% "sector"]$name
+  dp <- lv[tag == "demand-physical"]
+  po <- lv[tag == "physical-output"]
+  op <- nodes[tag == "output-primary" & type %in% "output"]
+  stp <- if (step == "input") nodes[type %in% "input"] else nodes[tag == "input-energy"]
+  if (minerals) stp <- stp[!(name %in% .recipes_minerals)]
+  dp_bp <- .recipes_by_parent(dp)
+  memo <- new.env(parent = emptyenv())
+  # I and T of a name, per (child input name, vintage); the children numbered in order of first appearance
+  coef_of <- function(X) {
+    o <- op[name %in% X]
+    u <- po[parent %in% o$id]
+    if (!nrow(u)) return(NULL)
+    uv <- as.character(u$vintage)
+    tv <- unique(uv)
+    tot <- .recipes_gsum(match(uv, tv), u$num, length(tv))
+    oo <- data.table(k = seq_len(nrow(u)), P = o$parent[match(u$parent, o$id)], oid = u$parent, v = uv)
+    j <- stp[, list(P = parent, iid = id, iname = name)][oo, on = "P", allow.cartesian = TRUE, nomatch = NULL]
+    j <- j[iid > oid]
+    if (!nrow(j)) return(NULL)
+    d <- dp[.recipes_rows(dp_bp, unique(j$iid))]
+    dd <- data.table(iid = d$parent, did = d$id, v = as.character(d$vintage), num = d$num)
+    rec <- dd[j, on = list(iid, v), allow.cartesian = TRUE, nomatch = NULL]
+    if (!nrow(rec)) return(NULL)
+    o <- order(rec$k, rec$did, method = "radix"); rec <- rec[o]
+    ch <- unique(rec$iname)
+    key <- paste(rec$iname, rec$v, sep = "\r")
+    uk <- unique(key)
+    first <- match(uk, key)
+    data.table(name = X, j = match(rec$iname[first], ch), child = rec$iname[first], v = rec$v[first],
+               I = .recipes_gsum(match(key, uk), rec$num, length(uk)), T = tot[match(rec$v[first], tv)])
+  }
+  sn <- unique(st$name)
+  sd <- dp[.recipes_rows(dp_bp, st$id)]
+  tk <- data.table(task = seq_along(sn), name = sn, path = sprintf("%05d", seq_along(sn)))
+  vl <- data.table(task = match(st$name[match(sd$parent, st$id)], sn), src = match(sd$id, dp$id),
+                   v = as.character(sd$vintage), num = sd$num, p = NA_real_)
+  o <- order(vl$task, method = "radix"); vl <- vl[o]   # stable: document order within a start name
+  out_tk <- list(); out_vl <- list()
+  depth <- 0L
+  while (nrow(tk)) {
+    depth <- depth + 1L
+    if (depth > 10000L) .evaluate_mi_error("org.basex.query.QueryException: Stack Overflow: Try tail recursion?")
+    g <- match(vl$task, tk$task)
+    s <- .recipes_gsum(g, vl$num, nrow(tk))
+    term <- tk$name %in% .recipes_trace_stop | !(tk$name %in% sector_names) | (!is.na(s) & s < 0.001)
+    if (any(term)) {
+      if (nchar(reg$name) == 2L) {
+        .gpq_abort("gpq_error_unsupported_query",
+                   sprintf("The recipe does not reproduce the query's retry in region USA for the 2-character region '%s'.",
+                           reg$name))
+      }
+      out_tk[[length(out_tk) + 1L]] <- tk[term]
+      out_vl[[length(out_vl) + 1L]] <- vl[term[g]]
+    }
+    if (all(term)) break
+    ex <- tk[!term]
+    cf <- rbindlist(lapply(unique(ex$name), function(X) {
+      if (!exists(X, envir = memo, inherits = FALSE)) assign(X, coef_of(X), envir = memo)
+      get(X, envir = memo, inherits = FALSE)
+    }))
+    if (!nrow(cf)) break
+    vx <- vl[!term[g]]
+    vx[, `:=`(pos = seq_len(.N), name = tk$name[match(task, tk$task)])]
+    J <- cf[vx, on = list(name, v), allow.cartesian = TRUE, nomatch = NULL]
+    J <- J[!is.na(I) & I > 0]
+    if (!nrow(J)) break
+    J[, p := num * (I / T)]                           # text { $out * ($inputSum div $totalOutputSum) }
+    J[, num := .recipes_rt(p)]
+    o <- order(J$task, J$j, J$pos, method = "radix"); J <- J[o]
+    ck <- J$task * 1e6 + J$j                          # (task, child) as one exact double
+    uc <- unique(ck)
+    fc <- match(uc, ck)
+    tk2 <- data.table(task = seq_along(uc), name = J$child[fc],
+                      path = paste0(tk$path[match(J$task[fc], tk$task)], sprintf("%05d", J$j[fc])))
+    vl <- data.table(task = match(ck, uc), src = J$src, v = J$v, num = J$num, p = J$p)
+    tk <- tk2
+  }
+  if (!length(out_tk)) return(NULL)
+  off <- 0L
+  for (k in seq_along(out_tk)) {
+    m <- match(out_vl[[k]]$task, out_tk[[k]]$task)
+    out_tk[[k]] <- copy(out_tk[[k]])[, task := off + seq_len(.N)]
+    out_vl[[k]] <- copy(out_vl[[k]])[, task := off + m]
+    off <- off + nrow(out_tk[[k]])
+  }
+  lt <- rbindlist(out_tk); lvv <- rbindlist(out_vl)
+  o <- order(lt$path, method = "radix"); lt <- lt[o]
+  o <- order(match(lvv$task, lt$task), method = "radix"); lvv <- lvv[o]   # stable: nodes keep their order within an end
+  if (!nrow(lvv)) return(NULL)
+  r <- dp[lvv$src]
+  cp <- is.na(lvv$p) & !is.nan(lvv$p)                # a stored node copied as it is
+  txt <- r$text
+  calc <- which(!cp & (need_text | !is.finite(lvv$p)))
+  txt[!cp] <- NA_character_
+  if (length(calc)) txt[calc] <- .recipes_text(lvv$p[calc])
+  rows <- data.table(g = match(lvv$task, lt$task), tag = r$tag, name = r$name, type = r$type, year = r$year,
+                     vintage = r$vintage, unit = r$unit, other_attrs = r$other_attrs,
+                     value = ifelse(cp, r$value, ifelse(is.na(txt), lvv$num, NA_real_)), text = txt)
+  list(elems = data.table(outer_tag = NA_character_, outer_name = NA_character_, tag = "input", name = lt$name,
+                          type = "input"),
+       rows = rows)
 }

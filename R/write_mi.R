@@ -49,6 +49,22 @@
   if (!is.null(b$error)) return(paste0(b$title, " had error: ", b$error))
   t <- b$table
   q <- function(v) ifelse(grepl(delim, v, fixed = TRUE), paste0("\"", v, "\""), v)
+  if (inherits(t, "gpq_mi_multi")) {
+    # MultiTableModel.exportToText (:681-711): "<title> Comments: <comments> (N Tables)" ("(1 Table)" for one or
+    # none), then per sub-table its label line and its own table text. `order`: one element per sub-table.
+    # Attributes for gpq_compare_mi: which lines are data rows, and the header line.
+    n <- length(t$tables)
+    out <- q(paste0(b$title, " Comments: ", if (is.na(t$comments)) "None" else t$comments,
+                    if (n > 1L) paste0(" (", n, " Tables)") else " (1 Table)"))
+    rows <- FALSE; head <- NA_integer_
+    for (k in seq_len(n)) {
+      sub <- .write_mi_block_lines(list(title = b$title, table = t$tables[[k]]), delim, order[[k]])
+      if (is.na(head)) head <- length(out) + 3L
+      out <- c(out, q(t$tables[[k]]$label), sub)
+      rows <- c(rows, FALSE, FALSE, FALSE, rep(TRUE, length(sub) - 2L))
+    }
+    return(structure(out, rows = rows, header = head))
+  }
   cols <- t$header
   is_global <- !("region" %in% cols)
   ins <- function(cells, what) {
@@ -171,15 +187,15 @@ gpq_batch <- function(file, db = NULL, out = NULL, eol = NULL, properties = NULL
     nm <- xml2::xml_name(kids)
     regions <- xml2::xml_attr(kids[nm == "region"], "name", default = "")
     is_all <- any(nm == "all-regions")
-    spec <- NULL
+    spec <- NULL; xml <- NA_character_
     for (q in kids[!nm %in% c("region", "all-regions")]) {
       s <- .catalogue_spec_node(q)
-      if (isTRUE(s$constructs)) spec <- s
+      if (isTRUE(s$constructs)) { spec <- s; xml <- as.character(q) }
     }
     glob <- "Global" %in% regions
     regions <- setdiff(regions, "Global")
     if (is_all) { regions <- all_regions; glob <- FALSE }
-    list(spec = spec, sets = c(if (length(regions)) list(regions), if (glob) list("Global")))
+    list(spec = spec, xml = xml, sets = c(if (length(regions)) list(regions), if (glob) list("Global")))
   })
   if (any(vapply(items, function(it) !length(it$sets), logical(1)))) {
     stop("An aQuery has no region to run. ModelInterface writes no CSV for this batch.")
@@ -191,7 +207,18 @@ gpq_batch <- function(file, db = NULL, out = NULL, eol = NULL, properties = NULL
   for (run in runs) for (it in items) {           # split runs: scenario outer, queries inner (BatchWindow.java:307)
     spec <- it$spec
     kind <- .catalogue_classify(spec$xpath)$kind
+    recipe <- if (kind == "calculated") {
+      tryCatch(.recipes_for(it$xml, spec), gpq_error_calculated_query = function(e) NULL)
+    }
     for (rs in it$sets) {
+      if (kind == "calculated" && !is.null(recipe)) {
+        blocks[[length(blocks) + 1L]] <- tryCatch(
+          .recipes_block(db, run, spec, rs, recipe, properties, tidy = FALSE),
+          gpq_error_unsupported_query = function(e) list(title = spec$title, regions = rs, table = NULL,
+                                                         error = conditionMessage(e), unsupported = TRUE,
+                                                         group = isTRUE(spec$group)))
+        next
+      }
       if (kind == "calculated") {
         blocks[[length(blocks) + 1L]] <- list(title = spec$title, regions = rs, table = NULL,
                                               error = "calculated query: not run by the engine", calculated = TRUE,
@@ -225,7 +252,8 @@ gpq_batch <- function(file, db = NULL, out = NULL, eol = NULL, properties = NULL
 #' @param encoding Encoding of `file`.
 #' @return A data frame with one row per block: `block`, `title`, `status` (`"identical"`; `"identical (JDK 8
 #'   digits)"`, where the only differences are number texts of the same double; `"differs"`; `"not run"`;
-#'   `"not found in MI CSV"`), `lines`, `differing_lines`, `first_difference`.
+#'   `"not found in MI CSV"`), `lines`, `differing_lines`, `first_difference`, `provenance` (`"recipe:<id>@<version>"`
+#'   for a block computed by a recipe, else `NA`).
 #' @export
 gpq_compare_mi <- function(x, file, properties = NULL, encoding = "MS949") {
   mi <- if (length(file) > 1L) file else gpq_read_mi_csv(file, encoding)   # a file, or its lines
@@ -258,10 +286,11 @@ gpq_compare_mi <- function(x, file, properties = NULL, encoding = "MS949") {
   out <- vector("list", length(x))
   for (k in seq_along(x)) {
     b <- x[[k]]
-    if (isTRUE(b$calculated) || isTRUE(b$unsupported) || is.na(starts[k])) {
+    if (isTRUE(b$calculated) || isTRUE(b$unsupported) || is.na(starts[k])) {   # a recipe block is compared
       out[[k]] <- data.frame(block = k, title = b$title,
                              status = if (is.na(starts[k])) "not found in MI CSV" else "not run",
-                             lines = NA_integer_, differing_lines = NA_integer_, first_difference = NA_character_)
+                             lines = NA_integer_, differing_lines = NA_integer_, first_difference = NA_character_,
+                             provenance = b$provenance %||% NA_character_)
       next
     }
     ours <- .write_mi_block_lines(b)
@@ -277,10 +306,12 @@ gpq_compare_mi <- function(x, file, properties = NULL, encoding = "MS949") {
       # Only year-value cells of data rows qualify (never the title, header, labels or Units), only in E notation
       # with the same exponent on both sides (JDK 8 differs in the mantissa digits only), and the doubles must
       # be identical bit for bit (so -0.0 and 0.0 differ).
-      h <- .write_mi_cells(ours[2])
+      # a group block: the shared header of its sub-tables, and only their data rows
+      h <- .write_mi_cells(ours[attr(ours, "header") %||% 2L])
+      is_row <- attr(ours, "rows") %||% (seq_along(ours) > 2L)
       num_cols <- which(h %in% setdiff(b$table$cols %||% character(), "Units"))
       same_double <- vapply(diff, function(i) {
-        if (i <= 2L) return(FALSE)
+        if (!is_row[i]) return(FALSE)
         a <- .write_mi_cells(o2[i]); m <- .write_mi_cells(t2[i])
         if (length(a) != length(m)) return(FALSE)
         d <- which(a != m)
@@ -298,7 +329,8 @@ gpq_compare_mi <- function(x, file, properties = NULL, encoding = "MS949") {
                            first_difference = if (length(diff)) sprintf("line %d of %d/%d: ours [%s] | MI [%s]", diff[1],
                                                                         length(ours), length(theirs),
                                                                         substr(o2[diff[1]], 1, 300),
-                                                                        substr(t2[diff[1]], 1, 300)) else NA_character_)
+                                                                        substr(t2[diff[1]], 1, 300)) else NA_character_,
+                           provenance = b$provenance %||% NA_character_)
   }
   do.call(rbind, out)
 }
