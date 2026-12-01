@@ -1,0 +1,40 @@
+Package: gcamparquetMI
+Title: Convert GCAM BaseX Databases to Parquet and Query Them Like ModelInterface
+Version: 0.2.0
+Authors@R:
+    person("KAIST IAM Group", email = "hmcjeon@kaist.ac.kr", role = c("aut", "cre", "cph"))
+Description: Converts GCAM BaseX output databases to Parquet and back without
+    Java, and runs the GCAM-native queries of a ModelInterface query file
+    (Main_queries.xml) on the Parquet data, returning the same tables as
+    ModelInterface. A desktop interface follows the ModelInterface layout.
+License: file LICENSE
+Encoding: UTF-8
+Depends:
+    R (>= 4.1)
+Imports:
+    arrow (>= 21.0.0.1),
+    data.table (>= 1.15.4),
+    DBI,
+    duckdb (>= 1.5.2),
+    jsonlite,
+    Rcpp,
+    xml2 (>= 1.4.0)
+LinkingTo:
+    Rcpp
+Suggests:
+    callr,
+    digest,
+    dplyr,
+    gcamreport,
+    lubridate,
+    pkgload,
+    ps,
+    readr,
+    rgcam,
+    shiny,
+    stringr,
+    testthat (>= 3.0.0),
+    tibble
+Config/testthat/edition: 3
+Roxygen: list(markdown = TRUE)
+Config/roxygen2/version: 8.1.0

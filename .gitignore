@@ -1,0 +1,9 @@
+# R and build artifacts
+.Rproj.user/
+.Rhistory
+.RData
+*.Rcheck/
+*.tar.gz
+src/*.o
+src/*.so
+src/*.dll
